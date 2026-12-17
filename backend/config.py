@@ -2,6 +2,7 @@ import os
 from datetime import timedelta
 from typing import Dict, List, Optional
 from dotenv import load_dotenv
+from sqlalchemy.engine import URL, make_url
 
 BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -32,12 +33,56 @@ def build_database_uri(
             raw_url = "mysql+pymysql://" + raw_url[len("mysql://"):]
         return raw_url
 
-    user = mysql_user if mysql_user is not None else os.environ.get("MYSQL_USER", "root")
+    app_env = os.environ.get("FLASK_ENV", os.environ.get("APP_ENV", "development")).lower()
+    raw_host = mysql_host if mysql_host is not None else os.environ.get("MYSQL_HOST")
+    host = (raw_host or "").strip()
+    if not host:
+        if app_env == "production":
+            raise RuntimeError(
+                "Production configuration error: Set DATABASE_URL or MYSQL_HOST in environment variables (refusing 127.0.0.1 fallback)."
+            )
+        host = "127.0.0.1"
+
+    user = (mysql_user if mysql_user is not None else os.environ.get("MYSQL_USER", "root") or "root").strip()
     password = mysql_password if mysql_password is not None else os.environ.get("MYSQL_PASSWORD", "")
-    host = mysql_host if mysql_host is not None else os.environ.get("MYSQL_HOST", "127.0.0.1")
-    port = mysql_port if mysql_port is not None else os.environ.get("MYSQL_PORT", "3306")
-    db_name = mysql_db if mysql_db is not None else os.environ.get("MYSQL_DB", "ai_recruitment_db")
-    return f"mysql+pymysql://{user}:{password}@{host}:{port}/{db_name}?charset=utf8mb4"
+    port_raw = (mysql_port if mysql_port is not None else os.environ.get("MYSQL_PORT", "3306") or "3306").strip()
+    db_name = (mysql_db if mysql_db is not None else os.environ.get("MYSQL_DB", "ai_recruitment_db") or "ai_recruitment_db").strip()
+
+    # Use SQLAlchemy URL.create so passwords with '@', ':', '/', '#', '%' are safely encoded
+    url_obj = URL.create(
+        drivername="mysql+pymysql",
+        username=user,
+        password=password,
+        host=host,
+        port=int(port_raw),
+        database=db_name,
+        query={"charset": "utf8mb4"},
+    )
+    return url_obj.render_as_string(hide_password=False)
+
+
+def get_safe_db_diagnostics(uri: str, ssl_ca: str = "") -> Dict[str, object]:
+    """Return non-sensitive database target diagnostics (never includes passwords or secrets)."""
+    try:
+        parsed = make_url(uri)
+        host = parsed.host or ""
+        port = parsed.port
+        database = parsed.database or ""
+    except Exception:
+        host, port, database = "<unparsed>", None, "<unparsed>"
+
+    has_db_url = bool(os.environ.get("DATABASE_URL", "").strip())
+    has_mysql_host = bool(os.environ.get("MYSQL_HOST", "").strip())
+    ca_clean = (ssl_ca or "").strip()
+    return {
+        "source": "DATABASE_URL" if has_db_url else "MYSQL_*",
+        "database_url_overrides_mysql_host": has_db_url and has_mysql_host,
+        "host": host,
+        "port": port,
+        "database": database,
+        "ssl_ca_configured": bool(ca_clean),
+        "ssl_ca_exists": os.path.isfile(ca_clean) if ca_clean else False,
+    }
 
 
 def build_engine_options(ssl_ca: Optional[str] = None) -> Dict[str, object]:
@@ -120,11 +165,11 @@ class Config:
     JWT_ACCESS_TOKEN_EXPIRES = timedelta(hours=int(os.environ.get("JWT_ACCESS_TOKEN_HOURS", "12")))
     JWT_TOKEN_LOCATION = ["headers"]
 
-    MYSQL_HOST = os.environ.get("MYSQL_HOST", "127.0.0.1")
-    MYSQL_PORT = os.environ.get("MYSQL_PORT", "3306")
-    MYSQL_USER = os.environ.get("MYSQL_USER", "root")
+    MYSQL_HOST = (os.environ.get("MYSQL_HOST") or ("127.0.0.1" if APP_ENV != "production" else "")).strip()
+    MYSQL_PORT = (os.environ.get("MYSQL_PORT") or "3306").strip()
+    MYSQL_USER = (os.environ.get("MYSQL_USER") or "root").strip()
     MYSQL_PASSWORD = os.environ.get("MYSQL_PASSWORD", "")
-    MYSQL_DB = os.environ.get("MYSQL_DB", "ai_recruitment_db")
+    MYSQL_DB = (os.environ.get("MYSQL_DB") or "ai_recruitment_db").strip()
     MYSQL_SSL_CA = os.environ.get("MYSQL_SSL_CA", "").strip()
 
     SQLALCHEMY_DATABASE_URI = build_database_uri()

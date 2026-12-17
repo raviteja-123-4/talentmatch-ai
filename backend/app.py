@@ -9,7 +9,14 @@ from flask_cors import CORS
 from flask_jwt_extended import JWTManager
 from sqlalchemy import text
 
-from config import Config, parse_cors_origins, validate_production_settings
+from config import (
+    Config,
+    build_database_uri,
+    build_engine_options,
+    get_safe_db_diagnostics,
+    parse_cors_origins,
+    validate_production_settings,
+)
 from models import db
 from routes.auth_routes import auth_bp
 from routes.candidate_routes import candidate_bp
@@ -22,11 +29,34 @@ def create_app(config_object=Config):
     app = Flask(__name__)
     app.config.from_object(config_object)
 
+    if config_object is Config:
+        # Resolve dynamically from current environment so late-bound Render env vars always take effect
+        app.config["SQLALCHEMY_DATABASE_URI"] = build_database_uri()
+        app.config["SQLALCHEMY_ENGINE_OPTIONS"] = build_engine_options(
+            os.environ.get("MYSQL_SSL_CA", app.config.get("MYSQL_SSL_CA", ""))
+        )
+
     validate_production_settings(
         app_env=app.config.get("APP_ENV", "development"),
         secret_key=app.config.get("SECRET_KEY"),
         jwt_secret_key=app.config.get("JWT_SECRET_KEY"),
     )
+
+    diag = get_safe_db_diagnostics(
+        app.config.get("SQLALCHEMY_DATABASE_URI", ""),
+        app.config.get("MYSQL_SSL_CA", ""),
+    )
+    print(
+        f"[Startup Config] env={app.config.get('APP_ENV')} db_source={diag['source']} "
+        f"db_host={diag['host']} db_port={diag['port']} db_name={diag['database']} "
+        f"ssl_ca_configured={diag['ssl_ca_configured']} ssl_ca_exists={diag['ssl_ca_exists']}",
+        flush=True,
+    )
+    if diag["database_url_overrides_mysql_host"]:
+        print(
+            "[Startup Config Warning] Both DATABASE_URL and MYSQL_HOST are set; DATABASE_URL takes precedence.",
+            flush=True,
+        )
 
     os.makedirs(app.config["UPLOAD_FOLDER"], exist_ok=True)
 

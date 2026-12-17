@@ -675,11 +675,25 @@ class TestTalentMatchE2E(unittest.TestCase):
         # Valid strong secrets + explicit origin succeed
         validate_production_settings("production", "a" * 40, "b" * 40, raw_cors_origins="https://app.vercel.app")
 
-        # 2. DATABASE_URL normalization & MYSQL_SSL_CA pooling configuration
+        # 2. DATABASE_URL normalization, special-char password encoding, & MYSQL_SSL_CA pooling configuration
         self.assertEqual(
             build_database_uri(database_url="mysql://u:p@cloud.mysql.internal:3306/prod_db"),
             "mysql+pymysql://u:p@cloud.mysql.internal:3306/prod_db",
         )
+        encoded_uri = build_database_uri(
+            database_url="",
+            mysql_user="prefix.root",
+            mysql_password="P@ss:w#rd/123",
+            mysql_host="tidb.example.com",
+            mysql_port="4000",
+            mysql_db="talentmatch",
+        )
+        from sqlalchemy.engine import make_url
+        parsed_uri = make_url(encoded_uri)
+        self.assertEqual(parsed_uri.host, "tidb.example.com")
+        self.assertEqual(parsed_uri.port, 4000)
+        self.assertEqual(parsed_uri.database, "talentmatch")
+        self.assertEqual(parsed_uri.password, "P@ss:w#rd/123")
         ssl_opts = build_engine_options(ssl_ca="/etc/ssl/certs/ca.pem")
         self.assertTrue(ssl_opts["pool_pre_ping"])
         self.assertEqual(ssl_opts["connect_args"], {"ssl": {"ca": "/etc/ssl/certs/ca.pem"}})
@@ -745,6 +759,43 @@ class TestTalentMatchE2E(unittest.TestCase):
         )
         self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
         self.assertIn("PROD_IMPORT_OK", ok_proc.stdout)
+        self.assertNotIn(valid_env["SECRET_KEY"], ok_proc.stdout)
+        self.assertNotIn(valid_env["JWT_SECRET_KEY"], ok_proc.stdout)
+
+        # 6. Production mode refuses silent 127.0.0.1 fallback when neither DATABASE_URL nor MYSQL_HOST is set
+        no_db_env = base_env.copy()
+        no_db_env["SECRET_KEY"] = valid_env["SECRET_KEY"]
+        no_db_env["JWT_SECRET_KEY"] = valid_env["JWT_SECRET_KEY"]
+        no_db_env.pop("DATABASE_URL", None)
+        no_db_env.pop("MYSQL_HOST", None)
+        no_db_proc = subprocess.run(
+            [sys.executable, "-c", "import app"],
+            cwd=backend_dir,
+            env=no_db_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(no_db_proc.returncode, 0)
+        self.assertIn("refusing 127.0.0.1 fallback", no_db_proc.stderr)
+
+        # 7. Discrete MYSQL_HOST resolves properly & logs safe diagnostics without leaking secrets
+        tidb_env = no_db_env.copy()
+        tidb_env["MYSQL_HOST"] = "gateway01.ap-southeast-1.prod.aws.tidbcloud.com"
+        tidb_env["MYSQL_PORT"] = "4000"
+        tidb_env["MYSQL_USER"] = "prefix.root"
+        tidb_env["MYSQL_PASSWORD"] = "SuperSecret!@#"
+        tidb_env["MYSQL_DB"] = "talentmatch"
+        tidb_proc = subprocess.run(
+            [sys.executable, "-c", "import app"],
+            cwd=backend_dir,
+            env=tidb_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(tidb_proc.returncode, 0, msg=tidb_proc.stderr)
+        self.assertIn("db_source=MYSQL_* db_host=gateway01.ap-southeast-1.prod.aws.tidbcloud.com db_port=4000 db_name=talentmatch", tidb_proc.stdout)
+        self.assertNotIn("SuperSecret!@#", tidb_proc.stdout + tidb_proc.stderr)
+        self.assertNotIn(tidb_env["SECRET_KEY"], tidb_proc.stdout + tidb_proc.stderr)
 
     def test_11_phase2b_pdf_security_storage_and_jitsi_domain(self):
         # 1. Query-string JWT disabled
