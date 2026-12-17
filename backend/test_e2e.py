@@ -1,0 +1,836 @@
+"""
+Comprehensive End-to-End Integration Test Suite for TalentMatch AI.
+Verifies:
+- MySQL Connectivity & Seeded 13 Tables
+- User Registration & JWT Authentication + Role-Based Authorization (401 / 403)
+- Candidate Profile Update & Automatic Skill Sync
+- PyMuPDF PDF Resume Upload, Extraction, Verification & PDF Preview
+- Candidate Job Application, Duplicate Prevention & Application Tracking
+- Recruiter Job Creation/Editing, Custom-Weight Ranking, Shortlist, Reject, Interview Scheduling/Updates & Mark-All-Read Notifications
+- Admin User Status Toggle, Platform Analytics & Activity Logs
+"""
+
+import io
+import os
+import sys
+import uuid
+import tempfile
+import subprocess
+import unittest
+from sqlalchemy import text
+from app import app
+from config import (
+    build_database_uri,
+    build_engine_options,
+    normalize_jitsi_domain,
+    parse_cors_origins,
+    validate_production_settings,
+)
+from utils.storage import resolve_resume_file_path
+from models import db, User, Job, Resume
+from ai_engine import create_pdf_from_text
+from ai_engine.resume_parser import extract_education, extract_experience_years
+from utils.email_service import send_real_email
+
+
+class TestTalentMatchE2E(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.client = app.test_client()
+        cls.uid_suffix = uuid.uuid4().hex[:8]
+        cls.test_cand_email = f"e2e_cand_{cls.uid_suffix}@talentmatch.ai"
+        cls.test_rec_email = f"e2e_rec_{cls.uid_suffix}@talentmatch.ai"
+        cls.created_user_ids = []
+        cls.created_job_ids = []
+        cls.created_resume_files = []
+
+        # Seeded accounts
+        cls.cand_token = cls._login("candidate@talentmatch.ai", "Candidate@123")
+        cls.rec_token = cls._login("recruiter@talentmatch.ai", "Recruiter@123")
+        cls.admin_token = cls._login("admin@talentmatch.ai", "Admin@123")
+
+        # Will be populated during registration & workflow tests
+        cls.new_cand_token = None
+        cls.new_cand_user_id = None
+        cls.new_rec_token = None
+        cls.new_rec_user_id = None
+        cls.test_job_id = None
+        cls.test_app_id = None
+        cls.test_interview_id = None
+
+    @classmethod
+    def tearDownClass(cls):
+        with app.app_context():
+            for job_id in cls.created_job_ids:
+                job = db.session.get(Job, job_id)
+                if job:
+                    db.session.delete(job)
+            for uid in cls.created_user_ids:
+                user = db.session.get(User, uid)
+                if user:
+                    db.session.delete(user)
+            db.session.commit()
+
+        for fpath in cls.created_resume_files:
+            if fpath and os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                except OSError:
+                    pass
+
+    @classmethod
+    def _login(cls, email, password):
+        resp = cls.client.post("/api/auth/login", json={"email": email, "password": password})
+        assert resp.status_code == 200, f"Login failed for {email}: {resp.get_json()}"
+        return resp.get_json()["access_token"]
+
+    def _headers(self, token):
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_01_health_check(self):
+        resp = self.client.get("/api/health")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["status"], "healthy")
+        self.assertEqual(data["database"], "MySQL connected")
+
+    def test_02_rbac_security(self):
+        self.assertEqual(self.client.get("/api/candidate/dashboard").status_code, 401)
+        self.assertEqual(self.client.get("/api/recruiter/dashboard", headers=self._headers(self.cand_token)).status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/dashboard", headers=self._headers(self.cand_token)).status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/users", headers=self._headers(self.rec_token)).status_code, 403)
+
+    def test_03_user_registration_and_login(self):
+        # Register new candidate
+        c_resp = self.client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "E2E Test Candidate",
+                "email": self.test_cand_email,
+                "password": "TestPassword@123",
+                "role": "candidate",
+                "desired_role": "Backend ML Engineer",
+            },
+        )
+        self.assertEqual(c_resp.status_code, 201)
+        c_data = c_resp.get_json()
+        self.__class__.new_cand_token = c_data["access_token"]
+        self.__class__.new_cand_user_id = c_data["user"]["id"]
+        self.created_user_ids.append(c_data["user"]["id"])
+
+        # Register new recruiter
+        r_resp = self.client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "E2E Test Recruiter",
+                "email": self.test_rec_email,
+                "password": "TestPassword@123",
+                "role": "recruiter",
+                "company_name": "E2E Verification Labs",
+            },
+        )
+        self.assertEqual(r_resp.status_code, 201)
+        r_data = r_resp.get_json()
+        self.__class__.new_rec_token = r_data["access_token"]
+        self.__class__.new_rec_user_id = r_data["user"]["id"]
+        self.created_user_ids.append(r_data["user"]["id"])
+
+        # Duplicate email rejected
+        dup_resp = self.client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "Duplicate",
+                "email": self.test_cand_email,
+                "password": "TestPassword@123",
+                "role": "candidate",
+            },
+        )
+        self.assertEqual(dup_resp.status_code, 409)
+
+        # Login with newly registered candidate
+        logged_token = self._login(self.test_cand_email, "TestPassword@123")
+        self.assertTrue(bool(logged_token))
+
+        # Login with explicit matching role succeeds for all 3 roles
+        for role_name, em, pw in [
+            ("candidate", "candidate@talentmatch.ai", "Candidate@123"),
+            ("recruiter", "recruiter@talentmatch.ai", "Recruiter@123"),
+            ("admin", "admin@talentmatch.ai", "Admin@123"),
+        ]:
+            ok_r = self.client.post("/api/auth/login", json={"email": em, "password": pw, "role": role_name})
+            self.assertEqual(ok_r.status_code, 200)
+            self.assertEqual(ok_r.get_json()["user"]["role"], role_name)
+
+        # Role mismatch rejected with 403
+        mismatch_r = self.client.post(
+            "/api/auth/login",
+            json={"email": "candidate@talentmatch.ai", "password": "Candidate@123", "role": "admin"},
+        )
+        self.assertEqual(mismatch_r.status_code, 403)
+        self.assertIn("Role mismatch", mismatch_r.get_json()["error"])
+
+        # Invalid password rejected with 401
+        bad_pw = self.client.post(
+            "/api/auth/login",
+            json={"email": "candidate@talentmatch.ai", "password": "WrongPassword", "role": "candidate"},
+        )
+        self.assertEqual(bad_pw.status_code, 401)
+        self.assertIn("Invalid email or password", bad_pw.get_json()["error"])
+
+        # Development Demo Login works for all 3 roles and accesses their protected portals
+        for role_name, dash_path in [
+            ("candidate", "/api/candidate/dashboard"),
+            ("recruiter", "/api/recruiter/dashboard"),
+            ("admin", "/api/admin/dashboard"),
+        ]:
+            d_resp = self.client.post("/api/auth/demo-login", json={"role": role_name})
+            self.assertEqual(d_resp.status_code, 200)
+            d_data = d_resp.get_json()
+            self.assertEqual(d_data["user"]["role"], role_name)
+            portal_resp = self.client.get(dash_path, headers=self._headers(d_data["access_token"]))
+            self.assertEqual(portal_resp.status_code, 200)
+
+        # Demo login blocked when ENABLE_DEMO_LOGIN is False (production safeguard)
+        prev_flag = app.config.get("ENABLE_DEMO_LOGIN")
+        try:
+            app.config["ENABLE_DEMO_LOGIN"] = False
+            prod_demo = self.client.post("/api/auth/demo-login", json={"role": "admin"})
+            self.assertEqual(prod_demo.status_code, 403)
+        finally:
+            app.config["ENABLE_DEMO_LOGIN"] = prev_flag
+
+        # Forgot password endpoint
+        fp_resp = self.client.post("/api/auth/forgot-password", json={"email": "candidate@talentmatch.ai"})
+        self.assertEqual(fp_resp.status_code, 200)
+
+    def test_04_candidate_profile_update_and_resume_flow(self):
+        token = self.__class__.new_cand_token
+        self.assertIsNotNone(token)
+
+        # Update candidate profile
+        prof_resp = self.client.put(
+            "/api/candidate/profile",
+            json={
+                "full_name": "E2E Updated Candidate",
+                "phone": "+91-9876500001",
+                "location": "Bengaluru, India",
+                "headline": "Python & Flask AI Engineer",
+                "desired_role": "AI Backend Engineer",
+                "years_experience": 3.5,
+                "education_level": "Master",
+                "education_details": "M.Tech in CSE",
+                "summary": "Building Flask REST APIs, MySQL schemas, and Scikit-learn TF-IDF ranking pipelines.",
+                "skills": ["Python", "Flask", "MySQL", "Scikit-learn", "Docker"],
+            },
+            headers=self._headers(token),
+        )
+        self.assertEqual(prof_resp.status_code, 200)
+        prof = prof_resp.get_json()["profile"]
+        self.assertEqual(prof["headline"], "Python & Flask AI Engineer")
+        self.assertEqual(prof["years_experience"], 3.5)
+        skill_names = [s["skill_name"] for s in prof["skills"]]
+        self.assertIn("Python", skill_names)
+        self.assertIn("Scikit-learn", skill_names)
+
+        # Upload PDF resume -> PyMuPDF extract -> verify -> preview
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+            pdf_path = tmp.name
+
+        try:
+            create_pdf_from_text(
+                pdf_path,
+                "E2E Test Candidate Resume",
+                [
+                    f"Email: {self.test_cand_email} | Phone: +91-9876500001",
+                    "3.5 years of experience building AI systems.",
+                    "Skills: Python, Flask, React, MySQL, Scikit-learn, NLP, Docker",
+                    "Education: M.Tech in Computer Science",
+                ],
+            )
+            with open(pdf_path, "rb") as f:
+                up_resp = self.client.post(
+                    "/api/candidate/resume/upload",
+                    data={"file": (f, "e2e_resume.pdf")},
+                    content_type="multipart/form-data",
+                    headers=self._headers(token),
+                )
+            self.assertEqual(up_resp.status_code, 201)
+            resume_data = up_resp.get_json()["resume"]
+            self.assertIn("Python", resume_data["extracted_skills"])
+            self.assertIn("NLP", resume_data["extracted_skills"])
+
+            # Track uploaded server file path for cleanup
+            with app.app_context():
+                res_obj = db.session.get(Resume, resume_data["id"])
+                if res_obj:
+                    self.created_resume_files.append(res_obj.file_path)
+
+            # Verify endpoint
+            v_resp = self.client.put(
+                f"/api/candidate/resume/{resume_data['id']}/verify",
+                json={
+                    "extracted_email": self.test_cand_email,
+                    "extracted_phone": "+91-9876500001",
+                    "extracted_education": "Master",
+                    "extracted_experience_years": 3.5,
+                    "extracted_skills": resume_data["extracted_skills"],
+                },
+                headers=self._headers(token),
+            )
+            self.assertEqual(v_resp.status_code, 200)
+            self.assertTrue(v_resp.get_json()["resume"]["is_verified"])
+
+            # Preview binary PDF
+            p_resp = self.client.get(
+                f"/api/candidate/resume/{resume_data['id']}/preview",
+                headers=self._headers(token),
+            )
+            self.assertEqual(p_resp.status_code, 200)
+            self.assertEqual(p_resp.mimetype, "application/pdf")
+        finally:
+            if os.path.exists(pdf_path):
+                os.remove(pdf_path)
+
+    def test_05_recommendations_exclude_expired_and_explain_scores(self):
+        resp = self.client.get("/api/candidate/recommendations", headers=self._headers(self.new_cand_token))
+        self.assertEqual(resp.status_code, 200)
+        recs = resp.get_json()
+        self.assertGreater(len(recs), 0)
+        titles = [r["job"]["title"] for r in recs]
+        self.assertNotIn("Legacy Systems PHP Intern (Expired Sample)", titles)
+
+        first_match = recs[0]["match"]
+        self.assertGreaterEqual(first_match["overall_score"], 0)
+        self.assertLessEqual(first_match["overall_score"], 100)
+        self.assertIn("explanation", first_match)
+        self.assertIn("matching_skills", first_match)
+        self.assertIn("missing_skills", first_match)
+
+    def test_06_recruiter_create_edit_job_and_candidate_apply(self):
+        # Recruiter creates a job
+        create_resp = self.client.post(
+            "/api/recruiter/jobs",
+            json={
+                "title": "E2E Python & NLP Engineer",
+                "department": "AI",
+                "location": "Remote",
+                "job_type": "Full-time",
+                "min_experience_years": 2.0,
+                "max_experience_years": 6.0,
+                "required_education": "Bachelor",
+                "salary_range": "15 - 20 LPA",
+                "description": "Build Flask and Scikit-learn NLP matching engines backed by MySQL.",
+                "qualifications": "Bachelor degree with Python, Flask, NLP, MySQL experience.",
+                "required_skills": [
+                    {"skill_name": "Python", "is_mandatory": True},
+                    {"skill_name": "Flask", "is_mandatory": True},
+                    {"skill_name": "NLP", "is_mandatory": False},
+                ],
+            },
+            headers=self._headers(self.new_rec_token),
+        )
+        self.assertEqual(create_resp.status_code, 201)
+        job_id = create_resp.get_json()["job"]["id"]
+        self.__class__.test_job_id = job_id
+        self.created_job_ids.append(job_id)
+
+        # Recruiter edits the job (PUT /api/recruiter/jobs/<id>)
+        edit_resp = self.client.put(
+            f"/api/recruiter/jobs/{job_id}",
+            json={
+                "title": "E2E Senior Python & NLP Engineer",
+                "description": "Updated description: architect Flask REST APIs, PyMuPDF parsers, and MySQL schemas.",
+                "expires_at": "2027-03-31T23:59:59",
+                "required_skills": [
+                    {"skill_name": "Python", "is_mandatory": True},
+                    {"skill_name": "Flask", "is_mandatory": True},
+                    {"skill_name": "MySQL", "is_mandatory": True},
+                ],
+            },
+            headers=self._headers(self.new_rec_token),
+        )
+        self.assertEqual(edit_resp.status_code, 200)
+        edited_job = edit_resp.get_json()["job"]
+        self.assertEqual(edited_job["title"], "E2E Senior Python & NLP Engineer")
+        self.assertIn("MySQL", [s["skill_name"] for s in edited_job["required_skills"]])
+
+        # Candidate applies to the job
+        apply_resp = self.client.post(
+            f"/api/candidate/jobs/{job_id}/apply",
+            json={"cover_note": "Strong fit with verified Python, Flask, and MySQL skills."},
+            headers=self._headers(self.new_cand_token),
+        )
+        self.assertEqual(apply_resp.status_code, 201)
+        app_obj = apply_resp.get_json()["application"]
+        self.__class__.test_app_id = app_obj["id"]
+
+        # Duplicate application blocked (409)
+        dup_apply = self.client.post(
+            f"/api/candidate/jobs/{job_id}/apply",
+            json={"cover_note": "Applying again"},
+            headers=self._headers(self.new_cand_token),
+        )
+        self.assertEqual(dup_apply.status_code, 409)
+
+        # Candidate views applications & tracking endpoint
+        list_resp = self.client.get("/api/candidate/applications", headers=self._headers(self.new_cand_token))
+        self.assertEqual(list_resp.status_code, 200)
+        self.assertTrue(any(a["id"] == self.__class__.test_app_id for a in list_resp.get_json()))
+
+        track_resp = self.client.get(
+            f"/api/candidate/applications/{self.__class__.test_app_id}",
+            headers=self._headers(self.new_cand_token),
+        )
+        self.assertEqual(track_resp.status_code, 200)
+        self.assertEqual(track_resp.get_json()["job_title"], "E2E Senior Python & NLP Engineer")
+
+    def test_07_recruiter_shortlist_interview_reject_notifications_and_ranking(self):
+        app_id = self.__class__.test_app_id
+        job_id = self.__class__.test_job_id
+        r_headers = self._headers(self.new_rec_token)
+
+        # Verify ranking with custom weights
+        rank_resp = self.client.get(
+            f"/api/recruiter/jobs/{job_id}/ranked-candidates?applicants_only=true&w_skills=0.6&w_experience=0.2&w_education=0.1&w_text=0.1",
+            headers=r_headers,
+        )
+        self.assertEqual(rank_resp.status_code, 200)
+        ranked = rank_resp.get_json()["ranked_candidates"]
+        self.assertEqual(len(ranked), 1)
+        self.assertEqual(ranked[0]["rank"], 1)
+
+        # Verify candidate profile endpoint returns the candidate's application ID for this recruiter
+        cand_id = ranked[0]["candidate"]["id"]
+        cand_prof_resp = self.client.get(f"/api/recruiter/candidates/{cand_id}", headers=r_headers)
+        self.assertEqual(cand_prof_resp.status_code, 200)
+        cand_apps = cand_prof_resp.get_json().get("applications", [])
+        self.assertTrue(any(a["id"] == app_id for a in cand_apps))
+
+        # Move to Under Review via PUT /status with notes
+        ur_resp = self.client.put(
+            f"/api/recruiter/applications/{app_id}/status",
+            json={"status": "under_review", "recruiter_notes": "Reviewing candidate profile"},
+            headers=r_headers,
+        )
+        self.assertEqual(ur_resp.status_code, 200)
+        self.assertEqual(ur_resp.get_json()["application"]["status"], "under_review")
+
+        # Shortlist WITHOUT request body (verifies fix for HTTP 415 bug)
+        short_resp = self.client.post(f"/api/recruiter/applications/{app_id}/shortlist", headers=r_headers)
+        self.assertEqual(short_resp.status_code, 200)
+        self.assertEqual(short_resp.get_json()["application"]["status"], "shortlisted")
+
+        # Verify recruiter dashboard count & candidate profile reflect shortlisted status
+        dash_after_shortlist = self.client.get("/api/recruiter/dashboard", headers=r_headers).get_json()
+        self.assertEqual(dash_after_shortlist["stats"]["shortlisted_count"], 1)
+        cand_prof_after = self.client.get(f"/api/recruiter/candidates/{cand_id}", headers=r_headers).get_json()
+        self.assertEqual(cand_prof_after["applications"][0]["status"], "shortlisted")
+
+        # Schedule Video Call Interview -> generates unique Jitsi Meet room URL
+        iv_resp = self.client.post(
+            f"/api/recruiter/applications/{app_id}/interview",
+            json={
+                "scheduled_at": "2027-01-15T11:30:00",
+                "interview_mode": "Video Call",
+                "feedback": "Round 1 architecture interview",
+            },
+            headers=r_headers,
+        )
+        self.assertEqual(iv_resp.status_code, 201)
+        iv_obj = iv_resp.get_json()["interview"]
+        iv_id = iv_obj["id"]
+        self.__class__.test_interview_id = iv_id
+        self.assertTrue(iv_obj["meeting_link"].startswith("https://meet.jit.si/TalentMatchAI-Int-"))
+        self.assertNotIn("meet.talentmatch.ai", iv_obj["meeting_link"])
+        self.assertEqual(iv_obj["status"], "scheduled")
+
+        # Schedule a second interview and confirm unique room ID per interview
+        iv2_resp = self.client.post(
+            f"/api/recruiter/applications/{app_id}/interview",
+            json={
+                "scheduled_at": "2027-01-16T11:30:00",
+                "interview_mode": "Video Call",
+                "feedback": "Round 2 follow-up",
+            },
+            headers=r_headers,
+        )
+        self.assertEqual(iv2_resp.status_code, 201)
+        iv2_id = iv2_resp.get_json()["interview"]["id"]
+        self.__class__.test_interview2_id = iv2_id
+        self.assertNotEqual(iv2_resp.get_json()["interview"]["meeting_link"], iv_obj["meeting_link"])
+
+        # Candidate & Recruiter dashboards both expose the scheduled interview + meeting_link
+        c_dash = self.client.get("/api/candidate/dashboard", headers=self._headers(self.new_cand_token)).get_json()
+        self.assertTrue(any(x["id"] == iv_id and x["meeting_link"] == iv_obj["meeting_link"] for x in c_dash["upcoming_interviews"]))
+        r_dash = self.client.get("/api/recruiter/dashboard", headers=r_headers).get_json()
+        self.assertTrue(any(x["id"] == iv_id and x["meeting_link"] == iv_obj["meeting_link"] for x in r_dash["upcoming_interviews"]))
+
+        # Protected Jitsi Room Access: both assigned candidate and owning recruiter get the exact same room_name
+        c_access = self.client.get(f"/api/auth/interviews/{iv_id}/access", headers=self._headers(self.new_cand_token))
+        self.assertEqual(c_access.status_code, 200)
+        r_access = self.client.get(f"/api/auth/interviews/{iv_id}/access", headers=r_headers)
+        self.assertEqual(r_access.status_code, 200)
+        self.assertEqual(c_access.get_json()["room_name"], r_access.get_json()["room_name"])
+        self.assertEqual(c_access.get_json()["jitsi_domain"], "meet.jit.si")
+
+        # Accessing room MUST NOT auto-mark interview completed
+        self.assertEqual(r_access.get_json()["interview"]["status"], "scheduled")
+
+        # Unauthorized users (other candidate, other recruiter, admin, unauthenticated) blocked
+        self.assertEqual(self.client.get(f"/api/auth/interviews/{iv_id}/access").status_code, 401)
+        self.assertEqual(self.client.get(f"/api/auth/interviews/{iv_id}/access", headers=self._headers(self.cand_token)).status_code, 403)
+        self.assertEqual(self.client.get(f"/api/auth/interviews/{iv_id}/access", headers=self._headers(self.rec_token)).status_code, 403)
+        self.assertEqual(self.client.get(f"/api/auth/interviews/{iv_id}/access", headers=self._headers(self.admin_token)).status_code, 403)
+
+        # Only recruiter manually marks interview completed
+        iv_upd = self.client.put(
+            f"/api/recruiter/interviews/{iv_id}",
+            json={"status": "completed", "feedback": "Strong technical answers"},
+            headers=r_headers,
+        )
+        self.assertEqual(iv_upd.status_code, 200)
+        self.assertEqual(iv_upd.get_json()["interview"]["status"], "completed")
+
+        # Reject WITHOUT request body (verifies fix for HTTP 415 bug)
+        rej_resp = self.client.post(f"/api/recruiter/applications/{app_id}/reject", headers=r_headers)
+        self.assertEqual(rej_resp.status_code, 200)
+        self.assertEqual(rej_resp.get_json()["application"]["status"], "rejected")
+
+        # Recruiter Mark All Read notifications
+        notif_read_all = self.client.put("/api/recruiter/notifications/read-all", headers=r_headers)
+        self.assertEqual(notif_read_all.status_code, 200)
+        notifs_after = self.client.get("/api/recruiter/notifications", headers=r_headers).get_json()
+        self.assertTrue(all(n["is_read"] for n in notifs_after))
+
+        # Recruiter analytics
+        analytics_resp = self.client.get("/api/recruiter/analytics", headers=r_headers)
+        self.assertEqual(analytics_resp.status_code, 200)
+        self.assertIn("status_distribution", analytics_resp.get_json())
+
+    def test_08_admin_user_status_toggle_analytics_and_logs(self):
+        a_headers = self._headers(self.admin_token)
+        target_uid = self.__class__.new_cand_user_id
+
+        # Deactivate newly created candidate
+        t1 = self.client.put(f"/api/admin/users/{target_uid}/toggle-status", headers=a_headers)
+        self.assertEqual(t1.status_code, 200)
+        self.assertFalse(t1.get_json()["user"]["is_active"])
+
+        # Deactivated user login blocked with 403
+        blocked_login = self.client.post(
+            "/api/auth/login",
+            json={"email": self.test_cand_email, "password": "TestPassword@123"},
+        )
+        self.assertEqual(blocked_login.status_code, 403)
+
+        # Reactivate user
+        t2 = self.client.put(f"/api/admin/users/{target_uid}/toggle-status", headers=a_headers)
+        self.assertEqual(t2.status_code, 200)
+        self.assertTrue(t2.get_json()["user"]["is_active"])
+
+        # Login succeeds again
+        ok_login = self.client.post(
+            "/api/auth/login",
+            json={"email": self.test_cand_email, "password": "TestPassword@123"},
+        )
+        self.assertEqual(ok_login.status_code, 200)
+
+        # Admin dashboard, analytics, and activity logs
+        dash_resp = self.client.get("/api/admin/dashboard", headers=a_headers)
+        self.assertEqual(dash_resp.status_code, 200)
+        self.assertGreaterEqual(dash_resp.get_json()["stats"]["total_users"], 7)
+
+        ana_resp = self.client.get("/api/admin/analytics", headers=a_headers)
+        self.assertEqual(ana_resp.status_code, 200)
+        self.assertIn("fairness_audit", ana_resp.get_json())
+
+        act_resp = self.client.get("/api/admin/activity", headers=a_headers)
+        self.assertEqual(act_resp.status_code, 200)
+        self.assertGreater(len(act_resp.get_json()), 0)
+
+    def test_09_audit_security_ai_parser_reschedule_hire_and_db_consistency(self):
+        # 1. Resume parser accuracy: no false positive on 'me'/'be' and overlapping spans merged
+        tricky_text = (
+            "Please contact me to be considered for software roles. "
+            "Software Engineer at AlphaCorp (Jan 2022 - Dec 2023). "
+            "Part-time Mentor at CodeClub (Jun 2022 - Aug 2022)."
+        )
+        self.assertIsNone(extract_education(tricky_text))
+        edu_res = extract_education("Graduated with M.Tech in Computer Science and B.E in IT")
+        self.assertIsNotNone(edu_res)
+        self.assertTrue(edu_res.startswith("Master"))
+        merged_exp = extract_experience_years(tricky_text)
+        self.assertGreaterEqual(merged_exp, 1.8)
+        self.assertLessEqual(merged_exp, 2.2)
+
+        # 2. Fake PDF magic-header upload rejected (400) & no orphan file created
+        c_headers = self._headers(self.new_cand_token)
+        upload_dir = app.config["UPLOAD_FOLDER"]
+        before_files = set(os.listdir(upload_dir)) if os.path.exists(upload_dir) else set()
+        fake_pdf = (io.BytesIO(b"NOT_A_PDF_SCRIPT_PAYLOAD"), "malicious.pdf")
+        fake_resp = self.client.post(
+            "/api/candidate/resume/upload",
+            data={"file": fake_pdf},
+            content_type="multipart/form-data",
+            headers=c_headers,
+        )
+        self.assertEqual(fake_resp.status_code, 400)
+        self.assertIn("Invalid PDF file signature", fake_resp.get_json()["error"])
+        after_files = set(os.listdir(upload_dir)) if os.path.exists(upload_dir) else set()
+        self.assertEqual(before_files, after_files)
+
+        # 3. Negative / invalid experience range validation on job creation & profile update
+        r_headers = self._headers(self.new_rec_token)
+        bad_job = self.client.post(
+            "/api/recruiter/jobs",
+            json={
+                "title": "Invalid Range Role",
+                "description": "Test desc",
+                "qualifications": "Test qual",
+                "min_experience_years": 6,
+                "max_experience_years": 2,
+            },
+            headers=r_headers,
+        )
+        self.assertEqual(bad_job.status_code, 400)
+        bad_prof = self.client.put("/api/candidate/profile", json={"years_experience": -3}, headers=c_headers)
+        self.assertEqual(bad_prof.status_code, 400)
+
+        # 4. Reschedule second interview -> sends notification & preserves Jitsi room link
+        iv2_id = self.__class__.test_interview2_id
+        resched_resp = self.client.put(
+            f"/api/recruiter/interviews/{iv2_id}",
+            json={
+                "status": "rescheduled",
+                "scheduled_at": "2027-02-01T15:30:00",
+                "feedback": "Moved to afternoon slot",
+            },
+            headers=r_headers,
+        )
+        self.assertEqual(resched_resp.status_code, 200)
+        self.assertEqual(resched_resp.get_json()["interview"]["status"], "rescheduled")
+        # Email service must NEVER claim delivery succeeded when MAIL_ENABLED=false
+        self.assertFalse(resched_resp.get_json()["email_notification"]["sent"])
+
+        # Cancel second interview -> candidate notification created & joining cancelled room returns 400
+        cancel_resp = self.client.put(
+            f"/api/recruiter/interviews/{iv2_id}",
+            json={"status": "cancelled"},
+            headers=r_headers,
+        )
+        self.assertEqual(cancel_resp.status_code, 200)
+        self.assertEqual(cancel_resp.get_json()["interview"]["status"], "cancelled")
+        blocked_join = self.client.get(f"/api/auth/interviews/{iv2_id}/access", headers=c_headers)
+        self.assertEqual(blocked_join.status_code, 400)
+
+        # 5. Full Hiring Decision ('hired') -> candidate notification created & email honesty verified
+        app_id = self.__class__.test_app_id
+        hire_resp = self.client.put(
+            f"/api/recruiter/applications/{app_id}/status",
+            json={"status": "hired", "recruiter_notes": "Offer extended after final round"},
+            headers=r_headers,
+        )
+        self.assertEqual(hire_resp.status_code, 200)
+        self.assertEqual(hire_resp.get_json()["application"]["status"], "hired")
+        self.assertFalse(hire_resp.get_json()["email_notification"]["sent"])
+
+        cand_notifs = self.client.get("/api/candidate/notifications", headers=c_headers).get_json()
+        titles = [n["title"] for n in cand_notifs]
+        self.assertIn("Interview Rescheduled", titles)
+        self.assertIn("Interview Cancelled", titles)
+        self.assertIn("Application Status: Hired", titles)
+
+        # 6. Direct SMTP helper honesty when disabled
+        with app.app_context():
+            app.config["MAIL_ENABLED"] = False
+            mail_res = send_real_email("test@example.com", "Test", "Body")
+            self.assertFalse(mail_res["sent"])
+
+            # 7. MySQL 13-table schema & referential integrity check
+            expected_tables = {
+                "users", "candidate_profiles", "recruiter_profiles", "resumes",
+                "skills", "candidate_skills", "jobs", "job_skills",
+                "applications", "matching_results", "notifications",
+                "interview_records", "activity_logs",
+            }
+            rows = db.session.execute(text("SHOW TABLES")).fetchall()
+            actual_tables = {r[0] for r in rows}
+            self.assertTrue(expected_tables.issubset(actual_tables))
+            orphan_apps = db.session.execute(
+                text("SELECT COUNT(*) FROM applications a LEFT JOIN jobs j ON a.job_id = j.id WHERE j.id IS NULL")
+            ).scalar()
+            self.assertEqual(orphan_apps, 0)
+
+    def test_10_phase2a_production_config_and_cors(self):
+        # 1. Production secret enforcement rejects missing, short, or dev default secrets
+        with self.assertRaises(RuntimeError):
+            validate_production_settings("production", "", "a" * 40)
+        with self.assertRaises(RuntimeError):
+            validate_production_settings("production", "talentmatch-ai-secret-key-2026-dev", "b" * 40)
+        with self.assertRaises(RuntimeError):
+            validate_production_settings("production", "a" * 40, "short-key")
+        with self.assertRaises(RuntimeError):
+            validate_production_settings("production", "a" * 40, "b" * 40, raw_cors_origins="*")
+
+        # Valid strong secrets + explicit origin succeed
+        validate_production_settings("production", "a" * 40, "b" * 40, raw_cors_origins="https://app.vercel.app")
+
+        # 2. DATABASE_URL normalization & MYSQL_SSL_CA pooling configuration
+        self.assertEqual(
+            build_database_uri(database_url="mysql://u:p@cloud.mysql.internal:3306/prod_db"),
+            "mysql+pymysql://u:p@cloud.mysql.internal:3306/prod_db",
+        )
+        ssl_opts = build_engine_options(ssl_ca="/etc/ssl/certs/ca.pem")
+        self.assertTrue(ssl_opts["pool_pre_ping"])
+        self.assertEqual(ssl_opts["connect_args"], {"ssl": {"ca": "/etc/ssl/certs/ca.pem"}})
+
+        # 3. CORS origin parsing never returns wildcard '*' and strips slashes
+        self.assertEqual(
+            parse_cors_origins("https://my-app.vercel.app/, *", app_env="production"),
+            ["https://my-app.vercel.app"],
+        )
+        self.assertEqual(
+            parse_cors_origins("", app_env="development"),
+            ["http://localhost:5173", "http://127.0.0.1:5173"],
+        )
+
+        # 4. Live CORS enforcement on /api/health (allowed vs untrusted origin)
+        allowed_resp = self.client.get("/api/health", headers={"Origin": "http://localhost:5173"})
+        self.assertEqual(allowed_resp.status_code, 200)
+        self.assertEqual(allowed_resp.headers.get("Access-Control-Allow-Origin"), "http://localhost:5173")
+        self.assertEqual(allowed_resp.headers.get("Access-Control-Allow-Credentials"), "true")
+
+        blocked_resp = self.client.get("/api/health", headers={"Origin": "https://untrusted.example.com"})
+        self.assertIsNone(blocked_resp.headers.get("Access-Control-Allow-Origin"))
+
+        # 5. Subprocess production startup check: fails without secrets, succeeds with valid prod env
+        backend_dir = os.path.dirname(os.path.abspath(__file__))
+        base_env = os.environ.copy()
+        base_env["FLASK_ENV"] = "production"
+        base_env.pop("SECRET_KEY", None)
+        base_env.pop("JWT_SECRET_KEY", None)
+
+        fail_proc = subprocess.run(
+            [sys.executable, "-c", "import app"],
+            cwd=backend_dir,
+            env=base_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(fail_proc.returncode, 0)
+        self.assertIn("Production configuration error", fail_proc.stderr)
+
+        valid_env = base_env.copy()
+        valid_env["SECRET_KEY"] = "prod_flask_secret_key_9f8a7b6c5d4e3f2a1b0c9d8e7f6a"
+        valid_env["JWT_SECRET_KEY"] = "prod_jwt_secret_key_1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c"
+        valid_env["DATABASE_URL"] = "mysql+pymysql://u:p@db.example.com:3306/talentmatch"
+        valid_env["CORS_ORIGINS"] = "https://talentmatch.vercel.app"
+
+        ok_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import app; c = app.app.config; "
+                "assert callable(app.app); "
+                "assert c['AUTO_CREATE_TABLES'] is False; "
+                "assert c['RUN_SEED_ON_BOOT'] is False; "
+                "assert c['ENABLE_DEMO_LOGIN'] is False; "
+                "assert c['CORS_ORIGINS'] == ['https://talentmatch.vercel.app']; "
+                "print('PROD_IMPORT_OK')",
+            ],
+            cwd=backend_dir,
+            env=valid_env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(ok_proc.returncode, 0, msg=ok_proc.stderr)
+        self.assertIn("PROD_IMPORT_OK", ok_proc.stdout)
+
+    def test_11_phase2b_pdf_security_storage_and_jitsi_domain(self):
+        # 1. Query-string JWT disabled
+        self.assertEqual(app.config["JWT_TOKEN_LOCATION"], ["headers"])
+
+        c_headers = self._headers(self.new_cand_token)
+        r_headers = self._headers(self.new_rec_token)
+        res_list = self.client.get("/api/candidate/resume", headers=c_headers).get_json()
+        self.assertGreater(len(res_list), 0)
+        resume_id = res_list[0]["id"]
+        cand_id = res_list[0]["candidate_id"]
+
+        # 2. Protected PDF preview rejects query-string ?token=, invalid JWT, and missing token
+        cand_preview_url = f"/api/candidate/resume/{resume_id}/preview"
+        rec_preview_url = f"/api/recruiter/candidates/{cand_id}/resume/preview?resume_id={resume_id}"
+
+        self.assertEqual(self.client.get(f"{cand_preview_url}?token={self.new_cand_token}").status_code, 401)
+        self.assertEqual(self.client.get(f"{rec_preview_url}&token={self.new_rec_token}").status_code, 401)
+        self.assertEqual(
+            self.client.get(cand_preview_url, headers={"Authorization": "Bearer invalid.jwt.token"}).status_code,
+            401,
+        )
+        self.assertEqual(
+            self.client.get(rec_preview_url, headers={"Authorization": "Bearer invalid.jwt.token"}).status_code,
+            401,
+        )
+        self.assertEqual(self.client.get(cand_preview_url).status_code, 401)
+        self.assertEqual(self.client.get(rec_preview_url, headers=c_headers).status_code, 403)
+
+        # Authorization header succeeds for both candidate & recruiter
+        c_pdf = self.client.get(cand_preview_url, headers=c_headers)
+        self.assertEqual(c_pdf.status_code, 200)
+        self.assertEqual(c_pdf.mimetype, "application/pdf")
+        self.assertTrue(c_pdf.data.startswith(b"%PDF-"))
+        c_pdf.close()
+
+        r_pdf = self.client.get(rec_preview_url, headers=r_headers)
+        self.assertEqual(r_pdf.status_code, 200)
+        self.assertEqual(r_pdf.mimetype, "application/pdf")
+        self.assertTrue(r_pdf.data.startswith(b"%PDF-"))
+        r_pdf.close()
+
+        # 3. Configurable UPLOAD_FOLDER resolution across container/disk mounts (e.g. /var/data/uploads/resumes)
+        with tempfile.TemporaryDirectory() as mount_dir:
+            stored_file = os.path.join(mount_dir, "mounted_resume.pdf")
+            with open(stored_file, "wb") as fp:
+                fp.write(b"%PDF-1.4 sample persistent mount test")
+            fake_resume = Resume(file_path="/old/ephemeral/path/mounted_resume.pdf", file_name="mounted_resume.pdf")
+            prev_upload_dir = app.config["UPLOAD_FOLDER"]
+            try:
+                app.config["UPLOAD_FOLDER"] = mount_dir
+                with app.app_context():
+                    resolved = resolve_resume_file_path(fake_resume)
+                self.assertEqual(resolved, stored_file)
+            finally:
+                app.config["UPLOAD_FOLDER"] = prev_upload_dir
+
+        # 4. Configurable JITSI_DOMAIN propagates across scheduling and access endpoints
+        self.assertEqual(normalize_jitsi_domain("https://custom.jitsi.example.com/"), "custom.jitsi.example.com")
+        prev_jitsi = app.config.get("JITSI_DOMAIN")
+        try:
+            app.config["JITSI_DOMAIN"] = "video.talentmatch.example.com"
+            iv_resp = self.client.post(
+                f"/api/recruiter/applications/{self.test_app_id}/interview",
+                json={
+                    "scheduled_at": "2027-03-01T10:00:00",
+                    "interview_mode": "Video Call",
+                    "feedback": "Configurable Jitsi domain verification",
+                },
+                headers=r_headers,
+            )
+            self.assertEqual(iv_resp.status_code, 201)
+            iv_obj = iv_resp.get_json()["interview"]
+            self.assertTrue(iv_obj["meeting_link"].startswith("https://video.talentmatch.example.com/TalentMatchAI-Int-"))
+            self.assertNotIn("meet.jit.si", iv_obj["meeting_link"])
+
+            iv_id = iv_obj["id"]
+            c_acc = self.client.get(f"/api/auth/interviews/{iv_id}/access", headers=c_headers).get_json()
+            r_acc = self.client.get(f"/api/auth/interviews/{iv_id}/access", headers=r_headers).get_json()
+            self.assertEqual(c_acc["jitsi_domain"], "video.talentmatch.example.com")
+            self.assertEqual(r_acc["jitsi_domain"], "video.talentmatch.example.com")
+            self.assertEqual(c_acc["room_name"], r_acc["room_name"])
+            self.assertTrue(c_acc["room_name"].startswith("TalentMatchAI-Int-"))
+        finally:
+            app.config["JITSI_DOMAIN"] = prev_jitsi
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
