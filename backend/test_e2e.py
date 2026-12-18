@@ -696,7 +696,8 @@ class TestTalentMatchE2E(unittest.TestCase):
         self.assertEqual(parsed_uri.password, "P@ss:w#rd/123")
         ssl_opts = build_engine_options(ssl_ca="/etc/ssl/certs/ca.pem")
         self.assertTrue(ssl_opts["pool_pre_ping"])
-        self.assertEqual(ssl_opts["connect_args"], {"ssl": {"ca": "/etc/ssl/certs/ca.pem"}})
+        self.assertEqual(ssl_opts["connect_args"]["ssl"], {"ca": "/etc/ssl/certs/ca.pem"})
+        self.assertEqual(ssl_opts["connect_args"]["connect_timeout"], 15)
 
         # 3. CORS origin parsing never returns wildcard '*' and strips slashes
         self.assertEqual(

@@ -87,17 +87,21 @@ def get_safe_db_diagnostics(uri: str, ssl_ca: str = "") -> Dict[str, object]:
 
 def build_engine_options(ssl_ca: Optional[str] = None) -> Dict[str, object]:
     """Build production-safe SQLAlchemy connection pool and optional MySQL SSL options."""
-    options: Dict[str, object] = {
+    connect_args: Dict[str, object] = {
+        "connect_timeout": int(os.environ.get("DB_CONNECT_TIMEOUT", "15")),
+    }
+    ca_path = (ssl_ca if ssl_ca is not None else os.environ.get("MYSQL_SSL_CA", "")).strip()
+    if ca_path:
+        connect_args["ssl"] = {"ca": ca_path}
+
+    return {
         "pool_pre_ping": True,
         "pool_recycle": int(os.environ.get("DB_POOL_RECYCLE", "280")),
         "pool_size": int(os.environ.get("DB_POOL_SIZE", "5")),
         "max_overflow": int(os.environ.get("DB_MAX_OVERFLOW", "10")),
         "pool_timeout": int(os.environ.get("DB_POOL_TIMEOUT", "30")),
+        "connect_args": connect_args,
     }
-    ca_path = (ssl_ca if ssl_ca is not None else os.environ.get("MYSQL_SSL_CA", "")).strip()
-    if ca_path:
-        options["connect_args"] = {"ssl": {"ca": ca_path}}
-    return options
 
 
 def parse_cors_origins(raw_origins: Optional[str] = None, app_env: str = "development") -> List[str]:

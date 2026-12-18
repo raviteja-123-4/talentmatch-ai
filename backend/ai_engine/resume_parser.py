@@ -7,7 +7,10 @@ import re
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-import fitz  # PyMuPDF
+try:
+    import pymupdf as fitz  # PyMuPDF >= 1.24
+except ImportError:
+    import fitz  # Fallback for older PyMuPDF releases
 
 from .skills_dict import SKILL_TAXONOMY, normalize_skill_name
 
