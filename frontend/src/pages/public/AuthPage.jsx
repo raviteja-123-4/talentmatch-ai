@@ -208,11 +208,7 @@ export default function AuthPage({ mode = 'login' }) {
       });
       navigate(`/${createdUser.role}/dashboard`, { replace: true });
     } catch (err) {
-      if (!err.response) {
-        setError('Unable to reach authentication server. Please verify backend API configuration.');
-      } else {
-        setError(err.response?.data?.error || 'Registration failed.');
-      }
+      setError(err.response?.data?.error || err.userMessage || 'Registration failed.');
     } finally {
       setLoading(false);
     }

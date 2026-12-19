@@ -5,7 +5,7 @@ export const API_BASE_URL = rawApiUrl || 'http://127.0.0.1:5000/api';
 
 const api = axios.create({
   baseURL: API_BASE_URL,
-  timeout: 30000,
+  timeout: 65000,
   headers: {
     'Content-Type': 'application/json',
   },
