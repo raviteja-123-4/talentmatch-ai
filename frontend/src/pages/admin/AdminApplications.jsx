@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { AlertCircle } from 'lucide-react';
 import PortalLayout from '../../components/PortalLayout';
 import api from '../../api/client';
 
@@ -6,9 +7,23 @@ export default function AdminApplications() {
   const [apps, setApps] = useState([]);
   const [statusFilter, setStatusFilter] = useState('');
   const [search, setSearch] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const loadApplications = () => {
+    setLoading(true);
+    setError('');
+    api
+      .get('/admin/applications')
+      .then((res) => setApps(Array.isArray(res.data) ? res.data : []))
+      .catch((err) =>
+        setError(err.response?.data?.error || err.userMessage || 'Failed to load applications.')
+      )
+      .finally(() => setLoading(false));
+  };
 
   useEffect(() => {
-    api.get('/admin/applications').then((res) => setApps(res.data));
+    loadApplications();
   }, []);
 
   const filtered = apps.filter((a) => {
@@ -46,6 +61,24 @@ export default function AdminApplications() {
           </select>
         </div>
 
+        {loading ? (
+          <div className="bg-white rounded-xl border border-slate-200 p-8 text-center text-slate-500 text-sm">
+            Loading applications...
+          </div>
+        ) : error ? (
+          <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-rose-700 text-sm flex flex-wrap items-center justify-between gap-4">
+            <span className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{error}</span>
+            </span>
+            <button
+              onClick={loadApplications}
+              className="px-4 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
         <div className="bg-white rounded-xl border border-slate-200 overflow-x-auto shadow-sm">
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase">
@@ -81,6 +114,7 @@ export default function AdminApplications() {
             </tbody>
           </table>
         </div>
+        )}
       </div>
     </PortalLayout>
   );

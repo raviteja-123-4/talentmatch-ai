@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import { ArrowLeft, MapPin, Briefcase, GraduationCap, Send, CheckCircle2, BookOpen } from 'lucide-react';
+import { ArrowLeft, MapPin, Briefcase, GraduationCap, Send, CheckCircle2, AlertCircle, BookOpen } from 'lucide-react';
 import PortalLayout from '../../components/PortalLayout';
 import MatchBreakdownCard from '../../components/MatchBreakdownCard';
 import api from '../../api/client';
@@ -8,37 +8,88 @@ import api from '../../api/client';
 export default function CandidateJobDetail() {
   const { id } = useParams();
   const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
   const [coverNote, setCoverNote] = useState('');
   const [applying, setApplying] = useState(false);
-  const [msg, setMsg] = useState('');
+  const [feedback, setFeedback] = useState(null);
 
   const load = async () => {
-    const res = await api.get(`/candidate/jobs/${id}`);
-    setData(res.data);
+    setLoadError('');
+    try {
+      const res = await api.get(`/candidate/jobs/${id}`);
+      setData(res.data);
+    } catch (err) {
+      setLoadError(err.response?.data?.error || err.userMessage || 'Failed to load job details.');
+    } finally {
+      setLoading(false);
+    }
   };
 
   useEffect(() => {
+    setLoading(true);
     load();
   }, [id]);
 
   const handleApply = async (e) => {
     e.preventDefault();
     setApplying(true);
+    setFeedback(null);
     try {
-      await api.post(`/candidate/jobs/${id}/apply`, { cover_note: coverNote });
-      setMsg('Application submitted! Recruiter notified with your AI match report.');
-      await load();
+      const res = await api.post(`/candidate/jobs/${id}/apply`, { cover_note: coverNote });
+      if (res.status === 201 && res.data?.application?.id) {
+        setFeedback({
+          type: 'success',
+          text: res.data?.message || 'Application submitted! Recruiter notified with your AI match report.',
+        });
+        setData((prev) =>
+          prev
+            ? { ...prev, already_applied: true, application: res.data.application }
+            : prev
+        );
+        await Promise.all([
+          load(),
+          api.get('/candidate/dashboard').catch(() => null),
+        ]);
+      } else {
+        setFeedback({
+          type: 'error',
+          text: res.data?.error || 'Could not confirm application submission.',
+        });
+      }
     } catch (err) {
-      setMsg(err.response?.data?.error || 'Could not apply');
+      setFeedback({
+        type: 'error',
+        text: err.response?.data?.error || err.userMessage || 'Could not submit application.',
+      });
     } finally {
       setApplying(false);
     }
   };
 
-  if (!data) {
+  if (loading && !data) {
     return (
       <PortalLayout title="Job Details">
         <div className="p-8 text-center text-slate-500">Loading job analysis...</div>
+      </PortalLayout>
+    );
+  }
+
+  if (loadError && !data) {
+    return (
+      <PortalLayout title="Job Details">
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-rose-700 text-sm flex flex-wrap items-center justify-between gap-4">
+          <span className="flex items-center gap-2"><AlertCircle className="w-4 h-4 shrink-0" /> {loadError}</span>
+          <button
+            onClick={() => {
+              setLoading(true);
+              load();
+            }}
+            className="px-4 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700"
+          >
+            Retry
+          </button>
+        </div>
       </PortalLayout>
     );
   }
@@ -52,9 +103,20 @@ export default function CandidateJobDetail() {
           <ArrowLeft className="w-4 h-4" /> Back to Jobs
         </Link>
 
-        {msg && (
-          <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-sm flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4" /> {msg}
+        {feedback && (
+          <div
+            className={`p-3.5 rounded-xl text-sm flex items-center gap-2 border ${
+              feedback.type === 'success'
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                : 'bg-rose-50 border-rose-200 text-rose-700'
+            }`}
+          >
+            {feedback.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            ) : (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            )}
+            <span>{feedback.text}</span>
           </div>
         )}
 

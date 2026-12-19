@@ -996,6 +996,129 @@ class TestTalentMatchE2E(unittest.TestCase):
         self.assertNotIn("Kubernetes", reactivated_match["missing_skills"])
         self.assertGreater(reactivated_match["overall_score"], after_match["overall_score"])
 
+    def test_13_application_submission_and_admin_visibility_regression(self):
+        nc_headers = self._headers(self.new_cand_token)
+        nr_headers = self._headers(self.new_rec_token)
+        a_headers = self._headers(self.admin_token)
+
+        baseline_admin = self.client.get("/api/admin/dashboard", headers=a_headers)
+        self.assertEqual(baseline_admin.status_code, 200)
+        baseline_count = baseline_admin.get_json()["stats"]["total_applications"]
+
+        # Create a fresh open job and an inactive job
+        open_job_resp = self.client.post(
+            "/api/recruiter/jobs",
+            json={
+                "title": "E2E Regression Cloud Engineer",
+                "description": "Python Flask Docker Kubernetes",
+                "qualifications": "B.Tech CS",
+                "min_experience_years": 1,
+                "max_experience_years": 5,
+                "required_education": "Bachelor",
+                "is_active": True,
+                "required_skills": [{"skill_name": "Python", "is_mandatory": True}],
+            },
+            headers=nr_headers,
+        )
+        self.assertEqual(open_job_resp.status_code, 201)
+        open_job_id = open_job_resp.get_json()["job"]["id"]
+        self.created_job_ids.append(open_job_id)
+
+        closed_job_resp = self.client.post(
+            "/api/recruiter/jobs",
+            json={
+                "title": "E2E Closed Position",
+                "description": "Python SQL",
+                "qualifications": "B.Tech CS",
+                "is_active": False,
+                "required_skills": [{"skill_name": "Python", "is_mandatory": True}],
+            },
+            headers=nr_headers,
+        )
+        self.assertEqual(closed_job_resp.status_code, 201)
+        closed_job_id = closed_job_resp.get_json()["job"]["id"]
+        self.created_job_ids.append(closed_job_id)
+
+        # Failed submissions must return non-201 errors and never add rows
+        unauth_resp = self.client.post(f"/api/candidate/jobs/{open_job_id}/apply", json={"cover_note": "no auth"})
+        self.assertEqual(unauth_resp.status_code, 401)
+        self.assertIn("error", unauth_resp.get_json())
+
+        wrong_role_resp = self.client.post(
+            f"/api/candidate/jobs/{open_job_id}/apply",
+            json={"cover_note": "recruiter role"},
+            headers=nr_headers,
+        )
+        self.assertEqual(wrong_role_resp.status_code, 403)
+        self.assertIn("error", wrong_role_resp.get_json())
+
+        closed_resp = self.client.post(
+            f"/api/candidate/jobs/{closed_job_id}/apply",
+            json={"cover_note": "closed"},
+            headers=nc_headers,
+        )
+        self.assertEqual(closed_resp.status_code, 400)
+        self.assertIn("error", closed_resp.get_json())
+
+        missing_resp = self.client.post(
+            "/api/candidate/jobs/9999999/apply",
+            json={"cover_note": "missing"},
+            headers=nc_headers,
+        )
+        self.assertEqual(missing_resp.status_code, 404)
+        self.assertIn("error", missing_resp.get_json())
+
+        # Count must remain unchanged after all failed attempts
+        mid_admin = self.client.get("/api/admin/dashboard", headers=a_headers).get_json()
+        self.assertEqual(mid_admin["stats"]["total_applications"], baseline_count)
+
+        # Valid application submission returns 201 and refreshes candidate + admin views
+        ok_resp = self.client.post(
+            f"/api/candidate/jobs/{open_job_id}/apply",
+            json={"cover_note": "Strong Python and Flask background"},
+            headers=nc_headers,
+        )
+        self.assertEqual(ok_resp.status_code, 201)
+        ok_data = ok_resp.get_json()
+        created_app_id = ok_data["application"]["id"]
+        self.assertEqual(ok_data["application"]["status"], "applied")
+
+        # Duplicate application fails with 409 and does not create another row
+        dup_resp = self.client.post(
+            f"/api/candidate/jobs/{open_job_id}/apply",
+            json={"cover_note": "duplicate"},
+            headers=nc_headers,
+        )
+        self.assertEqual(dup_resp.status_code, 409)
+        self.assertIn("error", dup_resp.get_json())
+
+        # Candidate job detail & dashboard reflect the confirmed application
+        job_detail = self.client.get(f"/api/candidate/jobs/{open_job_id}", headers=nc_headers)
+        self.assertEqual(job_detail.status_code, 200)
+        self.assertTrue(job_detail.get_json()["already_applied"])
+        self.assertEqual(job_detail.get_json()["application"]["id"], created_app_id)
+
+        cand_dash = self.client.get("/api/candidate/dashboard", headers=nc_headers)
+        self.assertEqual(cand_dash.status_code, 200)
+        self.assertTrue(any(a["id"] == created_app_id for a in cand_dash.get_json()["recent_applications"]))
+
+        # Admin dashboard and applications list reflect the exact persisted count and row
+        after_admin = self.client.get("/api/admin/dashboard", headers=a_headers).get_json()
+        self.assertEqual(after_admin["stats"]["total_applications"], baseline_count + 1)
+
+        admin_apps_resp = self.client.get("/api/admin/applications", headers=a_headers)
+        self.assertEqual(admin_apps_resp.status_code, 200)
+        admin_apps = admin_apps_resp.get_json()
+        self.assertEqual(len(admin_apps), baseline_count + 1)
+        matched_app = next((a for a in admin_apps if a["id"] == created_app_id), None)
+        self.assertIsNotNone(matched_app)
+        self.assertIsNotNone(matched_app["match_result"])
+        self.assertEqual(matched_app["job_title"], "E2E Regression Cloud Engineer")
+
+        # Non-admin blocked from /api/admin/applications
+        self.assertEqual(self.client.get("/api/admin/applications", headers=nc_headers).status_code, 403)
+        self.assertEqual(self.client.get("/api/admin/applications").status_code, 401)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
