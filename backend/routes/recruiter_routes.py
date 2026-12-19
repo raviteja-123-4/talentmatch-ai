@@ -2,11 +2,14 @@ import os
 import uuid
 from datetime import datetime
 from flask import Blueprint, request, jsonify, send_file, current_app
+from sqlalchemy import func
+from sqlalchemy.orm import joinedload
 
 from models import (
     db,
     RecruiterProfile,
     CandidateProfile,
+    CandidateSkill,
     Resume,
     Skill,
     Job,
@@ -15,6 +18,9 @@ from models import (
     MatchingResult,
     Notification,
     InterviewRecord,
+    serialize_candidates_bulk,
+    serialize_jobs_bulk,
+    serialize_applications_bulk,
 )
 from utils.auth import role_required, get_current_user, log_activity, create_notification
 from utils.storage import resolve_resume_file_path
@@ -73,11 +79,35 @@ def _sync_job_skills(job_id: int, skills_input: list):
 def dashboard():
     user = get_current_user()
     rec = _get_or_create_recruiter_profile(user)
-    jobs = rec.jobs.order_by(Job.created_at.desc()).all()
+    jobs = (
+        Job.query.options(joinedload(Job.recruiter).joinedload(RecruiterProfile.user))
+        .filter(Job.recruiter_id == rec.id)
+        .order_by(Job.created_at.desc())
+        .all()
+    )
     job_ids = [j.id for j in jobs]
 
-    apps = Application.query.filter(Application.job_id.in_(job_ids)).order_by(Application.applied_at.desc()).all() if job_ids else []
-    interviews = rec.interviews.order_by(InterviewRecord.scheduled_at.asc()).all()
+    apps = (
+        Application.query.options(
+            joinedload(Application.job).joinedload(Job.recruiter),
+            joinedload(Application.candidate).joinedload(CandidateProfile.user),
+        )
+        .filter(Application.job_id.in_(job_ids))
+        .order_by(Application.applied_at.desc())
+        .all()
+        if job_ids
+        else []
+    )
+    interviews = (
+        InterviewRecord.query.options(
+            joinedload(InterviewRecord.candidate).joinedload(CandidateProfile.user),
+            joinedload(InterviewRecord.recruiter).joinedload(RecruiterProfile.user),
+            joinedload(InterviewRecord.application).joinedload(Application.job),
+        )
+        .filter(InterviewRecord.recruiter_id == rec.id)
+        .order_by(InterviewRecord.scheduled_at.asc())
+        .all()
+    )
     unread_count = Notification.query.filter_by(user_id=user.id, is_read=False).count()
 
     shortlisted = sum(1 for a in apps if a.status == "shortlisted")
@@ -93,8 +123,8 @@ def dashboard():
             "interviews_scheduled": sum(1 for iv in interviews if iv.status == "scheduled"),
             "unread_notifications": unread_count,
         },
-        "recent_jobs": [j.to_dict(include_skills=True) for j in jobs[:5]],
-        "recent_applications": [a.to_dict(include_match=True) for a in apps[:6]],
+        "recent_jobs": serialize_jobs_bulk(jobs[:5], include_skills=True),
+        "recent_applications": serialize_applications_bulk(apps[:6], include_match=True),
         "upcoming_interviews": [iv.to_dict() for iv in interviews[:5]],
     }), 200
 
@@ -131,8 +161,13 @@ def update_profile():
 def list_jobs():
     user = get_current_user()
     rec = _get_or_create_recruiter_profile(user)
-    jobs = rec.jobs.order_by(Job.created_at.desc()).all()
-    return jsonify([j.to_dict(include_skills=True) for j in jobs]), 200
+    jobs = (
+        Job.query.options(joinedload(Job.recruiter).joinedload(RecruiterProfile.user))
+        .filter(Job.recruiter_id == rec.id)
+        .order_by(Job.created_at.desc())
+        .all()
+    )
+    return jsonify(serialize_jobs_bulk(jobs, include_skills=True)), 200
 
 
 @recruiter_bp.route("/jobs", methods=["POST"])
@@ -231,6 +266,11 @@ def update_job(job_id):
     if "required_skills" in data and isinstance(data["required_skills"], list):
         _sync_job_skills(job.id, data["required_skills"])
 
+    # Invalidate cached AI scores for this job and refresh existing applicants immediately
+    MatchingResult.query.filter_by(job_id=job.id).delete()
+    db.session.commit()
+    rank_candidates_for_job(job, applicants_only=True, force_recompute=True)
+
     log_activity(user.id, "JOB_UPDATED", "job", job.id, f"Updated job '{job.title}'")
     return jsonify({"message": "Job updated successfully", "job": job.to_dict(include_skills=True)}), 200
 
@@ -260,20 +300,28 @@ def get_ranked_candidates(job_id):
     if not job:
         return jsonify({"error": "Job not found"}), 404
 
-    # Optional dynamic weights override via query parameters
+    # Optional dynamic weights override via query parameters (use cache when matching default weights)
     weights = None
     if any(k in request.args for k in ["w_skills", "w_experience", "w_education", "w_text"]):
-        weights = {
+        parsed_weights = {
             "skills": float(request.args.get("w_skills", 0.50)),
             "experience": float(request.args.get("w_experience", 0.20)),
             "education": float(request.args.get("w_education", 0.10)),
             "text_similarity": float(request.args.get("w_text", 0.20)),
         }
+        is_default = (
+            abs(parsed_weights["skills"] - 0.50) < 1e-6
+            and abs(parsed_weights["experience"] - 0.20) < 1e-6
+            and abs(parsed_weights["education"] - 0.10) < 1e-6
+            and abs(parsed_weights["text_similarity"] - 0.20) < 1e-6
+        )
+        if not is_default:
+            weights = parsed_weights
 
     applicants_only = request.args.get("applicants_only", "true").lower() == "true"
     ranked = rank_candidates_for_job(job, weights=weights, applicants_only=applicants_only)
     return jsonify({
-        "job": job.to_dict(include_skills=True),
+        "job": serialize_jobs_bulk([job], include_skills=True)[0],
         "applicants_only": applicants_only,
         "ranked_candidates": ranked,
     }), 200
@@ -284,21 +332,24 @@ def get_ranked_candidates(job_id):
 def view_applications():
     user = get_current_user()
     rec = _get_or_create_recruiter_profile(user)
-    job_ids = [j.id for j in rec.jobs.all()]
+    job_ids = [r[0] for r in db.session.query(Job.id).filter(Job.recruiter_id == rec.id).all()]
     if not job_ids:
         return jsonify([]), 200
 
     job_id_filter = request.args.get("job_id", type=int)
     status_filter = request.args.get("status")
 
-    query = Application.query.filter(Application.job_id.in_(job_ids))
+    query = Application.query.options(
+        joinedload(Application.job).joinedload(Job.recruiter),
+        joinedload(Application.candidate).joinedload(CandidateProfile.user),
+    ).filter(Application.job_id.in_(job_ids))
     if job_id_filter:
         query = query.filter(Application.job_id == job_id_filter)
     if status_filter:
         query = query.filter(Application.status == status_filter)
 
     apps = query.order_by(Application.applied_at.desc()).all()
-    return jsonify([a.to_dict(include_match=True) for a in apps]), 200
+    return jsonify(serialize_applications_bulk(apps, include_match=True)), 200
 
 
 def _apply_application_status_update(app_id, new_status, recruiter_notes=None):
@@ -520,9 +571,11 @@ def search_candidates():
     min_exp = request.args.get("min_experience", type=float)
     edu_filter = (request.args.get("education") or "").strip().lower()
 
-    candidates = CandidateProfile.query.all()
+    candidates = CandidateProfile.query.options(joinedload(CandidateProfile.user)).all()
+    serialized = serialize_candidates_bulk(candidates, include_skills=True, include_latest_resume=True)
+
     results = []
-    for cand in candidates:
+    for cand, cand_dict in zip(candidates, serialized):
         if cand.user and not cand.user.is_active:
             continue
         if min_exp is not None and (cand.years_experience or 0) < min_exp:
@@ -530,16 +583,16 @@ def search_candidates():
         if edu_filter and edu_filter not in (cand.education_level or "").lower():
             continue
 
-        cand_skills = [cs.skill.name.lower() for cs in cand.skills.all() if cs.skill]
+        cand_skills = [s["skill_name"].lower() for s in cand_dict.get("skills", []) if s.get("skill_name")]
         if skill_filter and not any(skill_filter in s for s in cand_skills):
             continue
 
         if q:
-            haystack = f"{cand.user.full_name if cand.user else ''} {cand.headline or ''} {cand.summary or ''} {cand.desired_role or ''} {' '.join(cand_skills)}".lower()
+            haystack = f"{cand_dict.get('full_name') or ''} {cand.headline or ''} {cand.summary or ''} {cand.desired_role or ''} {' '.join(cand_skills)}".lower()
             if q not in haystack:
                 continue
 
-        results.append(cand.to_dict(include_skills=True, include_latest_resume=True))
+        results.append(cand_dict)
 
     return jsonify(results), 200
 
@@ -603,14 +656,22 @@ def recruitment_analytics():
     matches = MatchingResult.query.filter(MatchingResult.job_id.in_(job_ids)).all() if job_ids else []
 
     status_dist = {}
+    app_count_by_job = {}
+    shortlisted_by_job = {}
     for st in ["applied", "under_review", "shortlisted", "interview_scheduled", "hired", "rejected"]:
-        status_dist[st] = sum(1 for a in apps if a.status == st)
+        status_dist[st] = 0
+    for a in apps:
+        if a.status in status_dist:
+            status_dist[a.status] += 1
+        app_count_by_job[a.job_id] = app_count_by_job.get(a.job_id, 0) + 1
+        if a.status == "shortlisted":
+            shortlisted_by_job[a.job_id] = shortlisted_by_job.get(a.job_id, 0) + 1
 
     applications_per_job = [
         {
             "job_title": j.title[:24] + ("..." if len(j.title) > 24 else ""),
-            "applications": j.applications.count(),
-            "shortlisted": j.applications.filter_by(status="shortlisted").count(),
+            "applications": app_count_by_job.get(j.id, 0),
+            "shortlisted": shortlisted_by_job.get(j.id, 0),
         }
         for j in jobs
     ]

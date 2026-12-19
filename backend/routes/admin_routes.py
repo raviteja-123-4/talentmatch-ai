@@ -1,15 +1,22 @@
 from flask import Blueprint, request, jsonify
+from sqlalchemy import func
+from sqlalchemy.orm import joinedload
 from models import (
     db,
     User,
     CandidateProfile,
+    CandidateSkill,
     RecruiterProfile,
     Job,
+    JobSkill,
     Application,
     MatchingResult,
     InterviewRecord,
     ActivityLog,
     Skill,
+    serialize_candidates_bulk,
+    serialize_jobs_bulk,
+    serialize_applications_bulk,
 )
 from utils.auth import role_required, get_current_user, log_activity
 
@@ -78,14 +85,14 @@ def toggle_user_status(user_id):
 @admin_bp.route("/candidates", methods=["GET"])
 @role_required("admin")
 def list_candidates():
-    candidates = CandidateProfile.query.all()
-    return jsonify([c.to_dict(include_skills=True, include_latest_resume=True) for c in candidates]), 200
+    candidates = CandidateProfile.query.options(joinedload(CandidateProfile.user)).all()
+    return jsonify(serialize_candidates_bulk(candidates, include_skills=True, include_latest_resume=True)), 200
 
 
 @admin_bp.route("/recruiters", methods=["GET"])
 @role_required("admin")
 def list_recruiters():
-    recruiters = RecruiterProfile.query.all()
+    recruiters = RecruiterProfile.query.options(joinedload(RecruiterProfile.user)).all()
     return jsonify([r.to_dict() for r in recruiters]), 200
 
 
@@ -105,8 +112,8 @@ def toggle_recruiter_verification(recruiter_id):
 @admin_bp.route("/jobs", methods=["GET"])
 @role_required("admin")
 def list_all_jobs():
-    jobs = Job.query.order_by(Job.created_at.desc()).all()
-    return jsonify([j.to_dict(include_skills=True) for j in jobs]), 200
+    jobs = Job.query.options(joinedload(Job.recruiter).joinedload(RecruiterProfile.user)).order_by(Job.created_at.desc()).all()
+    return jsonify(serialize_jobs_bulk(jobs, include_skills=True)), 200
 
 
 @admin_bp.route("/jobs/<int:job_id>/toggle", methods=["PUT"])
@@ -139,36 +146,59 @@ def delete_job(job_id):
 @admin_bp.route("/applications", methods=["GET"])
 @role_required("admin")
 def list_all_applications():
-    apps = Application.query.order_by(Application.applied_at.desc()).all()
-    return jsonify([a.to_dict(include_match=True) for a in apps]), 200
+    apps = (
+        Application.query.options(
+            joinedload(Application.job).joinedload(Job.recruiter),
+            joinedload(Application.candidate).joinedload(CandidateProfile.user),
+        )
+        .order_by(Application.applied_at.desc())
+        .all()
+    )
+    return jsonify(serialize_applications_bulk(apps, include_match=True)), 200
 
 
 @admin_bp.route("/analytics", methods=["GET"])
 @role_required("admin")
 def platform_analytics():
+    role_counts = {
+        r: cnt
+        for r, cnt in db.session.query(User.role, func.count(User.id)).group_by(User.role).all()
+    }
     users_by_role = [
-        {"role": r.title(), "count": User.query.filter_by(role=r).count()}
+        {"role": r.title(), "count": role_counts.get(r, 0)}
         for r in ["candidate", "recruiter", "admin"]
     ]
+
+    app_counts = {
+        st: cnt
+        for st, cnt in db.session.query(Application.status, func.count(Application.id)).group_by(Application.status).all()
+    }
     apps_by_status = [
-        {"status": st.replace("_", " ").title(), "count": Application.query.filter_by(status=st).count()}
+        {"status": st.replace("_", " ").title(), "count": app_counts.get(st, 0)}
         for st in ["applied", "under_review", "shortlisted", "interview_scheduled", "hired", "rejected"]
     ]
-    matches = MatchingResult.query.all()
-    avg_match = round(sum(m.overall_score for m in matches) / len(matches), 2) if matches else 0.0
 
-    # Top demanded skills across jobs
-    all_skills = Skill.query.all()
+    avg_val = db.session.query(func.avg(MatchingResult.overall_score)).scalar()
+    avg_match = round(float(avg_val), 2) if avg_val is not None else 0.0
+
+    # Top demanded skills across jobs using grouped SQL counts instead of 2*N queries
+    req_counts = {
+        sid: cnt
+        for sid, cnt in db.session.query(JobSkill.skill_id, func.count(JobSkill.id)).group_by(JobSkill.skill_id).all()
+    }
+    cand_counts = {
+        sid: cnt
+        for sid, cnt in db.session.query(CandidateSkill.skill_id, func.count(CandidateSkill.id)).group_by(CandidateSkill.skill_id).all()
+    }
     skill_demand = []
-    for sk in all_skills:
-        from models import JobSkill, CandidateSkill
-        req_count = JobSkill.query.filter_by(skill_id=sk.id).count()
-        cand_count = CandidateSkill.query.filter_by(skill_id=sk.id).count()
-        if req_count > 0 or cand_count > 0:
+    for sk in Skill.query.all():
+        rc = req_counts.get(sk.id, 0)
+        cc = cand_counts.get(sk.id, 0)
+        if rc > 0 or cc > 0:
             skill_demand.append({
                 "skill": sk.name,
-                "job_demand": req_count,
-                "candidate_supply": cand_count,
+                "job_demand": rc,
+                "candidate_supply": cc,
             })
     skill_demand.sort(key=lambda x: x["job_demand"], reverse=True)
 
@@ -189,5 +219,5 @@ def platform_analytics():
 @role_required("admin")
 def activity_monitoring():
     limit = request.args.get("limit", default=100, type=int)
-    logs = ActivityLog.query.order_by(ActivityLog.created_at.desc()).limit(limit).all()
+    logs = ActivityLog.query.options(joinedload(ActivityLog.user)).order_by(ActivityLog.created_at.desc()).limit(limit).all()
     return jsonify([l.to_dict() for l in logs]), 200

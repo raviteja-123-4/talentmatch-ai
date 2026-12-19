@@ -1,14 +1,25 @@
 import React, { useEffect, useState } from 'react';
-import { GraduationCap, CheckCircle2, AlertTriangle, BookOpen } from 'lucide-react';
+import { GraduationCap, CheckCircle2, AlertTriangle, BookOpen, AlertCircle } from 'lucide-react';
 import PortalLayout from '../../components/PortalLayout';
 import api from '../../api/client';
 
 export default function CandidateSkillGap() {
   const [results, setResults] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const load = () => {
+    setLoading(true);
+    setError('');
+    api
+      .get('/candidate/matching-results')
+      .then((res) => setResults(res.data))
+      .catch((err) => setError(err.userMessage || err.response?.data?.error || 'Failed to analyze skill gaps.'))
+      .finally(() => setLoading(false));
+  };
 
   useEffect(() => {
-    api.get('/candidate/matching-results').then((res) => setResults(res.data)).finally(() => setLoading(false));
+    load();
   }, []);
 
   return (
@@ -18,6 +29,11 @@ export default function CandidateSkillGap() {
     >
       {loading ? (
         <div className="p-8 text-center text-slate-500">Analyzing skill gaps...</div>
+      ) : error ? (
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-rose-700 text-sm flex items-center justify-between gap-4">
+          <span className="flex items-center gap-2"><AlertCircle className="w-4 h-4 shrink-0" /> {error}</span>
+          <button onClick={load} className="px-4 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold">Retry</button>
+        </div>
       ) : (
         <div className="space-y-6">
           <div className="bg-indigo-50 border border-indigo-200 rounded-xl p-4 text-xs text-indigo-900 flex items-center gap-2.5">

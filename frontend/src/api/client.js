@@ -1,9 +1,11 @@
 import axios from 'axios';
 
-export const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://127.0.0.1:5000/api';
+const rawApiUrl = (import.meta.env.VITE_API_URL || '').trim().replace(/\/+$/, '');
+export const API_BASE_URL = rawApiUrl || 'http://127.0.0.1:5000/api';
 
 const api = axios.create({
   baseURL: API_BASE_URL,
+  timeout: 30000,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -23,6 +25,13 @@ api.interceptors.response.use(
     if (error.response?.status === 401 && !error.config?.url?.includes('/auth/login')) {
       localStorage.removeItem('tm_token');
       localStorage.removeItem('tm_user');
+    }
+    if (error.code === 'ECONNABORTED') {
+      error.userMessage = 'Request timed out. Please try again.';
+    } else if (!error.response) {
+      error.userMessage = 'Network error. Unable to reach the backend server.';
+    } else {
+      error.userMessage = error.response?.data?.error || 'Request failed. Please try again.';
     }
     return Promise.reject(error);
   }

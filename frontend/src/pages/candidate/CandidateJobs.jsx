@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Search, MapPin, Briefcase, DollarSign, CheckCircle2 } from 'lucide-react';
+import { Search, MapPin, Briefcase, DollarSign, CheckCircle2, AlertCircle } from 'lucide-react';
 import PortalLayout from '../../components/PortalLayout';
 import api from '../../api/client';
 
@@ -9,12 +9,16 @@ export default function CandidateJobs() {
   const [q, setQ] = useState('');
   const [location, setLocation] = useState('');
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   const fetchJobs = async () => {
     setLoading(true);
+    setError('');
     try {
       const res = await api.get('/candidate/jobs', { params: { q, location } });
       setItems(res.data);
+    } catch (err) {
+      setError(err.userMessage || err.response?.data?.error || 'Failed to load jobs.');
     } finally {
       setLoading(false);
     }
@@ -50,6 +54,11 @@ export default function CandidateJobs() {
 
         {loading ? (
           <div className="p-8 text-center text-slate-500">Computing AI compatibility for active jobs...</div>
+        ) : error ? (
+          <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-rose-700 text-sm flex items-center justify-between gap-4">
+            <span className="flex items-center gap-2"><AlertCircle className="w-4 h-4 shrink-0" /> {error}</span>
+            <button onClick={fetchJobs} className="px-4 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold">Retry</button>
+          </div>
         ) : items.length === 0 ? (
           <div className="bg-white rounded-xl border border-slate-200 p-10 text-center text-slate-500">
             No matching active jobs found.

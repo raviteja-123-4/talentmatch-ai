@@ -1,25 +1,31 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Sparkles, RefreshCw, ArrowRight, CheckCircle2 } from 'lucide-react';
+import { Sparkles, RefreshCw, ArrowRight, CheckCircle2, AlertCircle } from 'lucide-react';
 import PortalLayout from '../../components/PortalLayout';
 import api from '../../api/client';
 
 export default function CandidateRecommendations() {
   const [recs, setRecs] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
-  const load = async () => {
+  const load = async (forceRefresh = false) => {
     setLoading(true);
+    setError('');
     try {
-      const res = await api.get('/candidate/recommendations');
+      const res = await api.get('/candidate/recommendations', {
+        params: forceRefresh ? { refresh: true } : undefined,
+      });
       setRecs(res.data);
+    } catch (err) {
+      setError(err.userMessage || err.response?.data?.error || 'Failed to load AI recommendations.');
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
-    load();
+    load(false);
   }, []);
 
   return (
@@ -34,7 +40,7 @@ export default function CandidateRecommendations() {
             <span>Showing {recs.length} active positions (expired and closed postings automatically excluded).</span>
           </div>
           <button
-            onClick={load}
+            onClick={() => load(true)}
             disabled={loading}
             className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold"
           >
@@ -45,6 +51,11 @@ export default function CandidateRecommendations() {
 
         {loading ? (
           <div className="p-8 text-center text-slate-500">Running TF-IDF matching across active jobs...</div>
+        ) : error ? (
+          <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-rose-700 text-sm flex items-center justify-between gap-4">
+            <span className="flex items-center gap-2"><AlertCircle className="w-4 h-4 shrink-0" /> {error}</span>
+            <button onClick={() => load(false)} className="px-4 py-1.5 rounded-lg bg-rose-600 text-white text-xs font-semibold">Retry</button>
+          </div>
         ) : (
           <div className="space-y-4">
             {recs.map((item, idx) => (

@@ -1,20 +1,48 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Users, Briefcase, ClipboardList, Activity, Building2, UserCheck } from 'lucide-react';
+import { Users, Briefcase, ClipboardList, Activity, Building2, UserCheck, AlertCircle } from 'lucide-react';
 import PortalLayout from '../../components/PortalLayout';
 import api from '../../api/client';
 
 export default function AdminDashboard() {
   const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const loadDashboard = () => {
+    setLoading(true);
+    setError('');
+    api
+      .get('/admin/dashboard')
+      .then((res) => setData(res.data))
+      .catch((err) => setError(err.userMessage || err.response?.data?.error || 'Failed to load admin dashboard.'))
+      .finally(() => setLoading(false));
+  };
 
   useEffect(() => {
-    api.get('/admin/dashboard').then((res) => setData(res.data));
+    loadDashboard();
   }, []);
 
-  if (!data) {
+  if (loading) {
     return (
       <PortalLayout title="Admin Dashboard">
         <div className="p-8 text-center text-slate-500">Loading platform overview...</div>
+      </PortalLayout>
+    );
+  }
+
+  if (error || !data) {
+    return (
+      <PortalLayout title="Admin Dashboard">
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-rose-700 text-sm flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="w-5 h-5 shrink-0" />
+            <span>{error || 'Unable to load platform overview.'}</span>
+          </div>
+          <button onClick={loadDashboard} className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700">
+            Retry
+          </button>
+        </div>
       </PortalLayout>
     );
   }

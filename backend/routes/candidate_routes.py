@@ -2,11 +2,13 @@ import os
 import json
 from datetime import datetime
 from flask import Blueprint, request, jsonify, current_app, send_file
+from sqlalchemy.orm import joinedload
 from werkzeug.utils import secure_filename
 
 from models import (
     db,
     CandidateProfile,
+    RecruiterProfile,
     Resume,
     Skill,
     CandidateSkill,
@@ -15,6 +17,8 @@ from models import (
     MatchingResult,
     Notification,
     InterviewRecord,
+    serialize_jobs_bulk,
+    serialize_applications_bulk,
 )
 from utils.auth import role_required, get_current_user, log_activity, create_notification
 from utils.storage import resolve_resume_file_path
@@ -23,6 +27,7 @@ from ai_engine import (
     normalize_skill_name,
     compute_and_store_match,
     refresh_candidate_recommendations,
+    get_filtered_jobs_for_candidate,
 )
 
 candidate_bp = Blueprint("candidate", __name__, url_prefix="/api/candidate")
@@ -81,11 +86,30 @@ def dashboard():
     user = get_current_user()
     cand = _get_or_create_candidate_profile(user)
     latest_resume = cand.resumes.order_by(Resume.uploaded_at.desc()).first()
-    apps = cand.applications.order_by(Application.applied_at.desc()).all()
+    cand_skills = (
+        CandidateSkill.query.options(joinedload(CandidateSkill.skill))
+        .filter(CandidateSkill.candidate_id == cand.id)
+        .all()
+    )
+    apps = (
+        Application.query.options(
+            joinedload(Application.job).joinedload(Job.recruiter),
+            joinedload(Application.candidate).joinedload(CandidateProfile.user),
+        )
+        .filter(Application.candidate_id == cand.id)
+        .order_by(Application.applied_at.desc())
+        .all()
+    )
     unread_count = Notification.query.filter_by(user_id=user.id, is_read=False).count()
 
-    # Refresh top recommendations cleanly
-    recs = refresh_candidate_recommendations(cand)
+    # Read cached AI matches without recomputing/rewriting DB on read-only dashboard navigation
+    recs = refresh_candidate_recommendations(
+        cand,
+        force_recompute=False,
+        candidate_skills=cand_skills,
+        latest_resume=latest_resume,
+        resume_loaded=True,
+    )
     top_recs = recs[:4]
     avg_match = round(sum(r["match"]["overall_score"] for r in recs) / len(recs), 1) if recs else 0.0
 
@@ -93,22 +117,36 @@ def dashboard():
     for a in apps:
         status_counts[a.status] = status_counts.get(a.status, 0) + 1
 
-    interviews = cand.interviews.order_by(InterviewRecord.scheduled_at.asc()).all()
+    interviews = (
+        InterviewRecord.query.options(
+            joinedload(InterviewRecord.candidate).joinedload(CandidateProfile.user),
+            joinedload(InterviewRecord.recruiter).joinedload(RecruiterProfile.user),
+            joinedload(InterviewRecord.application).joinedload(Application.job),
+        )
+        .filter(InterviewRecord.candidate_id == cand.id)
+        .order_by(InterviewRecord.scheduled_at.asc())
+        .all()
+    )
 
     return jsonify({
-        "profile": cand.to_dict(include_skills=True, include_latest_resume=True),
+        "profile": cand.to_dict(
+            include_skills=True,
+            include_latest_resume=True,
+            prefetched_skills=cand_skills,
+            prefetched_latest_resume=latest_resume,
+        ),
         "stats": {
             "total_applications": len(apps),
             "shortlisted_count": status_counts.get("shortlisted", 0),
             "interview_count": len(interviews),
-            "skills_count": cand.skills.count(),
+            "skills_count": len(cand_skills),
             "avg_match_score": avg_match,
             "unread_notifications": unread_count,
             "has_resume": latest_resume is not None,
             "resume_verified": bool(latest_resume and latest_resume.is_verified),
         },
         "top_recommendations": top_recs,
-        "recent_applications": [a.to_dict(include_match=True) for a in apps[:5]],
+        "recent_applications": serialize_applications_bulk(apps[:5], include_match=True),
         "upcoming_interviews": [iv.to_dict() for iv in interviews[:5]],
     }), 200
 
@@ -327,32 +365,7 @@ def explore_jobs():
     location = (request.args.get("location") or "").strip().lower()
     job_type = (request.args.get("job_type") or "").strip().lower()
 
-    now = datetime.utcnow()
-    jobs = Job.query.filter(Job.is_active == True).order_by(Job.created_at.desc()).all()
-    results = []
-    for job in jobs:
-        if job.expires_at and job.expires_at < now:
-            continue
-        if q:
-            haystack = f"{job.title} {job.description} {job.qualifications} {job.department or ''} {job.recruiter.company_name if job.recruiter else ''}".lower()
-            skill_str = " ".join([js.skill.name.lower() for js in job.required_skills.all() if js.skill])
-            if q not in haystack and q not in skill_str:
-                continue
-        if location and location not in (job.location or "").lower():
-            continue
-        if job_type and job_type != (job.job_type or "").lower():
-            continue
-
-        app_row = Application.query.filter_by(job_id=job.id, candidate_id=cand.id).first()
-        match_data = compute_and_store_match(job, cand, application=app_row, commit=False)
-        results.append({
-            "job": job.to_dict(include_skills=True),
-            "match": match_data,
-            "already_applied": app_row is not None,
-            "application_status": app_row.status if app_row else None,
-        })
-
-    db.session.commit()
+    results = get_filtered_jobs_for_candidate(cand, q=q, location=location, job_type=job_type)
     return jsonify(results), 200
 
 
@@ -361,15 +374,19 @@ def explore_jobs():
 def get_job_details(job_id):
     user = get_current_user()
     cand = _get_or_create_candidate_profile(user)
-    job = Job.query.get(job_id)
+    job = Job.query.options(joinedload(Job.recruiter)).get(job_id)
     if not job:
         return jsonify({"error": "Job not found"}), 404
 
     app_row = Application.query.filter_by(job_id=job.id, candidate_id=cand.id).first()
-    match_data = compute_and_store_match(job, cand, application=app_row, commit=True)
+    cached_match = MatchingResult.query.filter_by(job_id=job.id, candidate_id=cand.id).first()
+    if cached_match:
+        match_data = cached_match.to_dict()
+    else:
+        match_data = compute_and_store_match(job, cand, application=app_row, commit=True)
 
     return jsonify({
-        "job": job.to_dict(include_skills=True),
+        "job": serialize_jobs_bulk([job], include_skills=True)[0],
         "match": match_data,
         "already_applied": app_row is not None,
         "application": app_row.to_dict(include_match=False) if app_row else None,
@@ -381,7 +398,8 @@ def get_job_details(job_id):
 def ai_recommendations():
     user = get_current_user()
     cand = _get_or_create_candidate_profile(user)
-    recs = refresh_candidate_recommendations(cand)
+    force = request.args.get("refresh", "false").lower() == "true"
+    recs = refresh_candidate_recommendations(cand, force_recompute=force)
     return jsonify(recs), 200
 
 
@@ -390,8 +408,8 @@ def ai_recommendations():
 def get_matching_results():
     user = get_current_user()
     cand = _get_or_create_candidate_profile(user)
-    # Refresh active matches to ensure latest profile/resume data is reflected
-    recs = refresh_candidate_recommendations(cand)
+    force = request.args.get("refresh", "false").lower() == "true"
+    recs = refresh_candidate_recommendations(cand, force_recompute=force)
     return jsonify(recs), 200
 
 
@@ -460,8 +478,16 @@ def apply_to_job(job_id):
 def my_applications():
     user = get_current_user()
     cand = _get_or_create_candidate_profile(user)
-    apps = cand.applications.order_by(Application.applied_at.desc()).all()
-    return jsonify([a.to_dict(include_match=True) for a in apps]), 200
+    apps = (
+        Application.query.options(
+            joinedload(Application.job).joinedload(Job.recruiter),
+            joinedload(Application.candidate).joinedload(CandidateProfile.user),
+        )
+        .filter(Application.candidate_id == cand.id)
+        .order_by(Application.applied_at.desc())
+        .all()
+    )
+    return jsonify(serialize_applications_bulk(apps, include_match=True)), 200
 
 
 @candidate_bp.route("/applications/<int:app_id>", methods=["GET"])

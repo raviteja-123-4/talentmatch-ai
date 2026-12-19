@@ -17,7 +17,7 @@ import uuid
 import tempfile
 import subprocess
 import unittest
-from sqlalchemy import text
+from sqlalchemy import event, text
 from app import app
 from config import (
     build_database_uri,
@@ -882,6 +882,119 @@ class TestTalentMatchE2E(unittest.TestCase):
             self.assertTrue(c_acc["room_name"].startswith("TalentMatchAI-Int-"))
         finally:
             app.config["JITSI_DOMAIN"] = prev_jitsi
+
+    def test_12_performance_caching_and_no_n_plus_one(self):
+        # Prime any missing seeded matches once before measuring steady-state GET navigation
+        c_headers = self._headers(self.cand_token)
+        r_headers = self._headers(self.rec_token)
+        a_headers = self._headers(self.admin_token)
+
+        self.client.get("/api/candidate/recommendations?refresh=true", headers=c_headers)
+        self.client.get("/api/recruiter/jobs/1/ranked-candidates", headers=r_headers)
+
+        recorded = []
+
+        def _capture_sql(conn, cursor, statement, parameters, context, executemany):
+            recorded.append(statement)
+
+        with app.app_context():
+            event.listen(db.engine, "before_cursor_execute", _capture_sql)
+        try:
+            endpoints = [
+                ("CAND_DASHBOARD", "/api/candidate/dashboard", c_headers, 15, True),
+                ("CAND_RECS", "/api/candidate/recommendations", c_headers, 8, True),
+                ("CAND_MATCH_RESULTS", "/api/candidate/matching-results", c_headers, 8, True),
+                ("CAND_JOBS", "/api/candidate/jobs", c_headers, 8, True),
+                ("REC_DASHBOARD", "/api/recruiter/dashboard", r_headers, 12, True),
+                ("REC_RANKED_JOB1", "/api/recruiter/jobs/1/ranked-candidates", r_headers, 16, True),
+                (
+                    "REC_RANKED_DEFAULT_PARAMS",
+                    "/api/recruiter/jobs/1/ranked-candidates?applicants_only=true&w_skills=0.5&w_experience=0.2&w_education=0.1&w_text=0.2",
+                    r_headers,
+                    16,
+                    True,
+                ),
+                ("ADMIN_ANALYTICS", "/api/admin/analytics", a_headers, 8, True),
+                ("ADMIN_CANDIDATES", "/api/admin/candidates", a_headers, 5, True),
+            ]
+            for label, path, hdrs, max_q, no_match_writes in endpoints:
+                recorded.clear()
+                resp = self.client.get(path, headers=hdrs)
+                self.assertEqual(resp.status_code, 200, msg=f"{label} failed: {resp.get_json()}")
+                q_count = len(recorded)
+                self.assertLessEqual(
+                    q_count,
+                    max_q,
+                    msg=f"{label} executed {q_count} SQL queries (expected <= {max_q})",
+                )
+                if no_match_writes:
+                    writes = [
+                        s for s in recorded
+                        if ("matching_results" in s.lower() and s.lstrip().upper().startswith(("INSERT", "UPDATE", "DELETE")))
+                    ]
+                    self.assertEqual(writes, [], msg=f"{label} wrote to matching_results on read-only GET: {writes}")
+
+            # Verify cached recommendation scores match fresh recomputation (?refresh=true)
+            cached_recs = self.client.get("/api/candidate/recommendations", headers=c_headers).get_json()
+            fresh_recs = self.client.get("/api/candidate/recommendations?refresh=true", headers=c_headers).get_json()
+            self.assertEqual(len(cached_recs), len(fresh_recs))
+            for c_item, f_item in zip(cached_recs, fresh_recs):
+                self.assertEqual(c_item["job"]["id"], f_item["job"]["id"])
+                self.assertEqual(c_item["match"]["overall_score"], f_item["match"]["overall_score"])
+        finally:
+            with app.app_context():
+                event.remove(db.engine, "before_cursor_execute", _capture_sql)
+
+        # Verify job update invalidates stale cached matches and triggers fresh calculation
+        nc_headers = self._headers(self.new_cand_token)
+        nr_headers = self._headers(self.new_rec_token)
+        before_recs = self.client.get("/api/candidate/recommendations", headers=nc_headers).get_json()
+        before_match = next(r["match"] for r in before_recs if r["job"]["id"] == self.test_job_id)
+
+        upd_resp = self.client.put(
+            f"/api/recruiter/jobs/{self.test_job_id}",
+            json={
+                "required_skills": [
+                    {"skill_name": "Python", "is_mandatory": True},
+                    {"skill_name": "Flask", "is_mandatory": True},
+                    {"skill_name": "Kubernetes", "is_mandatory": True},
+                ]
+            },
+            headers=nr_headers,
+        )
+        self.assertEqual(upd_resp.status_code, 200)
+
+        after_recs = self.client.get("/api/candidate/recommendations", headers=nc_headers).get_json()
+        after_match = next(r["match"] for r in after_recs if r["job"]["id"] == self.test_job_id)
+        self.assertIsNotNone(after_match.get("id"))
+        self.assertIn("Kubernetes", after_match["missing_skills"])
+        self.assertNotEqual(before_match["overall_score"], after_match["overall_score"])
+
+        # Existing applicant's match_result on /recruiter/applications must be immediately updated after job edit
+        rec_apps = self.client.get(f"/api/recruiter/applications?job_id={self.test_job_id}", headers=nr_headers).get_json()
+        self.assertTrue(len(rec_apps) >= 1)
+        self.assertIsNotNone(rec_apps[0]["match_result"])
+        self.assertIn("Kubernetes", rec_apps[0]["match_result"]["missing_skills"])
+
+        # Deactivating a job while candidate updates profile must invalidate stale inactive cache
+        self.client.put(f"/api/admin/jobs/{self.test_job_id}/toggle", headers=a_headers)
+        prof_upd = self.client.put(
+            "/api/candidate/profile",
+            json={
+                "skills": [
+                    {"skill_name": "Python", "proficiency": "Expert", "years_used": 3.0},
+                    {"skill_name": "Flask", "proficiency": "Advanced", "years_used": 2.0},
+                    {"skill_name": "Kubernetes", "proficiency": "Advanced", "years_used": 2.0},
+                ]
+            },
+            headers=nc_headers,
+        )
+        self.assertEqual(prof_upd.status_code, 200)
+        self.client.put(f"/api/admin/jobs/{self.test_job_id}/toggle", headers=a_headers)
+        reactivated_recs = self.client.get("/api/candidate/recommendations", headers=nc_headers).get_json()
+        reactivated_match = next(r["match"] for r in reactivated_recs if r["job"]["id"] == self.test_job_id)
+        self.assertNotIn("Kubernetes", reactivated_match["missing_skills"])
+        self.assertGreater(reactivated_match["overall_score"], after_match["overall_score"])
 
 
 if __name__ == "__main__":

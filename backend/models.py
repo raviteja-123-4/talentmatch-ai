@@ -1,10 +1,14 @@
 import json
+from collections import defaultdict
 from datetime import datetime
 from urllib.parse import urlparse
 from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import func
+from sqlalchemy.orm import joinedload
 from werkzeug.security import generate_password_hash, check_password_hash
 
 db = SQLAlchemy()
+_UNSET = object()
 
 
 class User(db.Model):
@@ -64,7 +68,13 @@ class CandidateProfile(db.Model):
     matching_results = db.relationship("MatchingResult", backref="candidate", lazy="dynamic", cascade="all, delete-orphan")
     interviews = db.relationship("InterviewRecord", backref="candidate", lazy="dynamic", cascade="all, delete-orphan")
 
-    def to_dict(self, include_skills=True, include_latest_resume=False):
+    def to_dict(
+        self,
+        include_skills=True,
+        include_latest_resume=False,
+        prefetched_skills=_UNSET,
+        prefetched_latest_resume=_UNSET,
+    ):
         data = {
             "id": self.id,
             "user_id": self.user_id,
@@ -82,9 +92,14 @@ class CandidateProfile(db.Model):
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
         if include_skills:
-            data["skills"] = [cs.to_dict() for cs in self.skills.all()]
+            skills_list = self.skills.all() if prefetched_skills is _UNSET else prefetched_skills
+            data["skills"] = [cs.to_dict() for cs in skills_list]
         if include_latest_resume:
-            latest = self.resumes.order_by(Resume.uploaded_at.desc()).first()
+            latest = (
+                self.resumes.order_by(Resume.uploaded_at.desc()).first()
+                if prefetched_latest_resume is _UNSET
+                else prefetched_latest_resume
+            )
             data["latest_resume"] = latest.to_dict() if latest else None
         return data
 
@@ -249,7 +264,8 @@ class Job(db.Model):
             return False
         return self.expires_at < datetime.utcnow()
 
-    def to_dict(self, include_skills=True):
+    def to_dict(self, include_skills=True, prefetched_app_count=_UNSET, prefetched_skills=_UNSET):
+        app_count = self.applications.count() if prefetched_app_count is _UNSET else prefetched_app_count
         data = {
             "id": self.id,
             "recruiter_id": self.recruiter_id,
@@ -269,10 +285,11 @@ class Job(db.Model):
             "is_expired": self.is_expired,
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "created_at": self.created_at.isoformat() if self.created_at else None,
-            "applications_count": self.applications.count(),
+            "applications_count": app_count,
         }
         if include_skills:
-            data["required_skills"] = [js.to_dict() for js in self.required_skills.all()]
+            req_skills = self.required_skills.all() if prefetched_skills is _UNSET else prefetched_skills
+            data["required_skills"] = [js.to_dict() for js in req_skills]
         return data
 
 
@@ -332,8 +349,20 @@ class Application(db.Model):
 
     __table_args__ = (db.UniqueConstraint("job_id", "candidate_id", name="uq_job_candidate_app"),)
 
-    def to_dict(self, include_match=True):
-        match = MatchingResult.query.filter_by(job_id=self.job_id, candidate_id=self.candidate_id).first()
+    def to_dict(self, include_match=True, prefetched_match=_UNSET, prefetched_interviews=_UNSET):
+        if include_match:
+            match = (
+                MatchingResult.query.filter_by(job_id=self.job_id, candidate_id=self.candidate_id).first()
+                if prefetched_match is _UNSET
+                else prefetched_match
+            )
+        else:
+            match = None
+        iv_list = (
+            self.interviews.order_by(InterviewRecord.scheduled_at.desc()).all()
+            if prefetched_interviews is _UNSET
+            else prefetched_interviews
+        )
         data = {
             "id": self.id,
             "job_id": self.job_id,
@@ -352,7 +381,7 @@ class Application(db.Model):
             "recruiter_notes": self.recruiter_notes,
             "applied_at": self.applied_at.isoformat() if self.applied_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-            "interviews": [iv.to_dict() for iv in self.interviews.order_by(InterviewRecord.scheduled_at.desc()).all()],
+            "interviews": [iv.to_dict() for iv in iv_list],
         }
         if include_match:
             data["match_result"] = match.to_dict() if match else None
@@ -502,3 +531,111 @@ class ActivityLog(db.Model):
             "ip_address": self.ip_address,
             "created_at": self.created_at.isoformat() if self.created_at else None,
         }
+
+
+def serialize_candidates_bulk(candidates, include_skills=True, include_latest_resume=False):
+    """Serialize CandidateProfile rows using O(1) bulk queries instead of per-row lazy loading."""
+    if not candidates:
+        return []
+    cand_ids = [c.id for c in candidates]
+    skills_by_cand = defaultdict(list)
+    if include_skills:
+        for cs in (
+            CandidateSkill.query.options(joinedload(CandidateSkill.skill))
+            .filter(CandidateSkill.candidate_id.in_(cand_ids))
+            .all()
+        ):
+            skills_by_cand[cs.candidate_id].append(cs)
+
+    latest_resume_by_cand = {}
+    if include_latest_resume:
+        for res in (
+            Resume.query.filter(Resume.candidate_id.in_(cand_ids))
+            .order_by(Resume.uploaded_at.desc())
+            .all()
+        ):
+            if res.candidate_id not in latest_resume_by_cand:
+                latest_resume_by_cand[res.candidate_id] = res
+
+    return [
+        c.to_dict(
+            include_skills=include_skills,
+            include_latest_resume=include_latest_resume,
+            prefetched_skills=skills_by_cand.get(c.id, []) if include_skills else _UNSET,
+            prefetched_latest_resume=latest_resume_by_cand.get(c.id) if include_latest_resume else _UNSET,
+        )
+        for c in candidates
+    ]
+
+
+def serialize_jobs_bulk(jobs, include_skills=True):
+    """Serialize Job rows using O(1) bulk queries for application counts and skills."""
+    if not jobs:
+        return []
+    job_ids = [j.id for j in jobs]
+    app_counts = defaultdict(int)
+    for jid, cnt in (
+        db.session.query(Application.job_id, func.count(Application.id))
+        .filter(Application.job_id.in_(job_ids))
+        .group_by(Application.job_id)
+        .all()
+    ):
+        app_counts[jid] = cnt
+
+    skills_by_job = defaultdict(list)
+    if include_skills:
+        for js in (
+            JobSkill.query.options(joinedload(JobSkill.skill))
+            .filter(JobSkill.job_id.in_(job_ids))
+            .all()
+        ):
+            skills_by_job[js.job_id].append(js)
+
+    return [
+        j.to_dict(
+            include_skills=include_skills,
+            prefetched_app_count=app_counts.get(j.id, 0),
+            prefetched_skills=skills_by_job.get(j.id, []) if include_skills else _UNSET,
+        )
+        for j in jobs
+    ]
+
+
+def serialize_applications_bulk(apps, include_match=True):
+    """Serialize Application rows using O(1) bulk queries for MatchingResult and InterviewRecord."""
+    if not apps:
+        return []
+    app_ids = [a.id for a in apps]
+    job_ids = list({a.job_id for a in apps})
+    cand_ids = list({a.candidate_id for a in apps})
+
+    interviews_by_app = defaultdict(list)
+    for iv in (
+        InterviewRecord.query.options(
+            joinedload(InterviewRecord.candidate).joinedload(CandidateProfile.user),
+            joinedload(InterviewRecord.recruiter).joinedload(RecruiterProfile.user),
+            joinedload(InterviewRecord.application).joinedload(Application.job),
+        )
+        .filter(InterviewRecord.application_id.in_(app_ids))
+        .order_by(InterviewRecord.scheduled_at.desc())
+        .all()
+    ):
+        interviews_by_app[iv.application_id].append(iv)
+
+    matches_by_pair = {}
+    if include_match:
+        for m in (
+            MatchingResult.query.options(joinedload(MatchingResult.job).joinedload(Job.recruiter))
+            .filter(MatchingResult.job_id.in_(job_ids), MatchingResult.candidate_id.in_(cand_ids))
+            .all()
+        ):
+            matches_by_pair[(m.job_id, m.candidate_id)] = m
+
+    return [
+        a.to_dict(
+            include_match=include_match,
+            prefetched_match=matches_by_pair.get((a.job_id, a.candidate_id)) if include_match else _UNSET,
+            prefetched_interviews=interviews_by_app.get(a.id, []),
+        )
+        for a in apps
+    ]

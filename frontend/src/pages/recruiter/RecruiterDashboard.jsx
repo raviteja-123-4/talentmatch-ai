@@ -1,21 +1,48 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { Briefcase, ClipboardList, CheckCircle2, CalendarCheck, PlusCircle, Award, Video, Calendar } from 'lucide-react';
+import { Briefcase, ClipboardList, CheckCircle2, CalendarCheck, PlusCircle, Award, Video, Calendar, AlertCircle } from 'lucide-react';
 import PortalLayout from '../../components/PortalLayout';
 import api from '../../api/client';
 
 export default function RecruiterDashboard() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+
+  const loadDashboard = () => {
+    setLoading(true);
+    setError('');
+    api
+      .get('/recruiter/dashboard')
+      .then((res) => setData(res.data))
+      .catch((err) => setError(err.userMessage || err.response?.data?.error || 'Failed to load recruiter dashboard.'))
+      .finally(() => setLoading(false));
+  };
 
   useEffect(() => {
-    api.get('/recruiter/dashboard').then((res) => setData(res.data)).finally(() => setLoading(false));
+    loadDashboard();
   }, []);
 
   if (loading) {
     return (
       <PortalLayout title="Recruiter Dashboard" subtitle="Hiring pipeline overview">
         <div className="p-10 text-center text-slate-500">Loading recruiter dashboard...</div>
+      </PortalLayout>
+    );
+  }
+
+  if (error) {
+    return (
+      <PortalLayout title="Recruiter Dashboard" subtitle="Hiring pipeline overview">
+        <div className="bg-rose-50 border border-rose-200 rounded-xl p-6 text-rose-700 text-sm flex flex-wrap items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="w-5 h-5 shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button onClick={loadDashboard} className="px-4 py-2 rounded-lg bg-rose-600 text-white text-xs font-semibold hover:bg-rose-700">
+            Retry
+          </button>
+        </div>
       </PortalLayout>
     );
   }
