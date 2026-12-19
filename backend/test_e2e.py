@@ -10,27 +10,131 @@ Verifies:
 - Admin User Status Toggle, Platform Analytics & Activity Logs
 """
 
+import atexit
 import io
 import os
+import shutil
 import sys
 import uuid
 import tempfile
 import subprocess
 import unittest
+import pymysql
 from sqlalchemy import event, text
-from app import app
-from config import (
+from sqlalchemy.engine import make_url
+
+# Enforce an isolated disposable local MySQL test database & temp upload dir BEFORE importing app/config.
+# Guarantees E2E tests can NEVER connect to production TiDB or modify production/dev accounts.
+_TEST_UID = uuid.uuid4().hex[:8]
+_TEST_DB_NAME = f"ai_recruitment_test_{_TEST_UID}"
+_TEST_UPLOAD_DIR = tempfile.mkdtemp(prefix=f"tm_e2e_uploads_{_TEST_UID}_")
+_LOCAL_TEST_HOST = "127.0.0.1"
+_LOCAL_TEST_PORT = int(os.environ.get("E2E_MYSQL_PORT", "3306"))
+_LOCAL_TEST_USER = os.environ.get("E2E_MYSQL_USER", "root")
+_LOCAL_TEST_PASSWORD = os.environ.get("E2E_MYSQL_PASSWORD", "")
+
+os.environ["FLASK_ENV"] = "development"
+os.environ["APP_ENV"] = "development"
+os.environ["DATABASE_URL"] = ""
+os.environ["MYSQL_HOST"] = _LOCAL_TEST_HOST
+os.environ["MYSQL_PORT"] = str(_LOCAL_TEST_PORT)
+os.environ["MYSQL_USER"] = _LOCAL_TEST_USER
+os.environ["MYSQL_PASSWORD"] = _LOCAL_TEST_PASSWORD
+os.environ["MYSQL_DB"] = _TEST_DB_NAME
+os.environ["MYSQL_SSL_CA"] = ""
+os.environ["UPLOAD_FOLDER"] = _TEST_UPLOAD_DIR
+os.environ["AUTO_CREATE_TABLES"] = "true"
+os.environ["RUN_SEED_ON_BOOT"] = "true"
+os.environ["ENABLE_DEMO_LOGIN"] = "true"
+
+
+def _create_disposable_test_db():
+    conn = pymysql.connect(
+        host=_LOCAL_TEST_HOST,
+        port=_LOCAL_TEST_PORT,
+        user=_LOCAL_TEST_USER,
+        password=_LOCAL_TEST_PASSWORD,
+        charset="utf8mb4",
+        autocommit=True,
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"CREATE DATABASE `{_TEST_DB_NAME}` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+            )
+    finally:
+        conn.close()
+
+
+_create_disposable_test_db()
+
+from app import app  # noqa: E402
+os.environ.pop("AUTO_CREATE_TABLES", None)
+os.environ.pop("RUN_SEED_ON_BOOT", None)
+os.environ.pop("ENABLE_DEMO_LOGIN", None)
+from config import (  # noqa: E402
     build_database_uri,
     build_engine_options,
     normalize_jitsi_domain,
     parse_cors_origins,
     validate_production_settings,
 )
-from utils.storage import resolve_resume_file_path
-from models import db, User, Job, Resume
-from ai_engine import create_pdf_from_text
-from ai_engine.resume_parser import extract_education, extract_experience_years
-from utils.email_service import send_real_email
+from utils.storage import resolve_resume_file_path  # noqa: E402
+from models import db, User, Job, Resume, ActivityLog  # noqa: E402
+from ai_engine import create_pdf_from_text  # noqa: E402
+from ai_engine.resume_parser import extract_education, extract_experience_years  # noqa: E402
+from utils.email_service import send_real_email  # noqa: E402
+
+_resolved_test_url = make_url(app.config.get("SQLALCHEMY_DATABASE_URI", ""))
+if (
+    _resolved_test_url.host not in ("127.0.0.1", "localhost")
+    or "tidb" in (_resolved_test_url.host or "").lower()
+    or _resolved_test_url.database != _TEST_DB_NAME
+):
+    raise RuntimeError(
+        f"Unsafe E2E database target ({_resolved_test_url.host}/{_resolved_test_url.database}); "
+        f"refusing to run outside disposable database {_TEST_DB_NAME}."
+    )
+
+_CLEANED_UP_TEST_DB = False
+
+
+def _cleanup_disposable_test_env():
+    global _CLEANED_UP_TEST_DB
+    if _CLEANED_UP_TEST_DB:
+        return
+    _CLEANED_UP_TEST_DB = True
+    try:
+        with app.app_context():
+            db.session.remove()
+            db.engine.dispose()
+    except Exception:
+        pass
+    if _TEST_DB_NAME.startswith("ai_recruitment_test_"):
+        try:
+            conn = pymysql.connect(
+                host=_LOCAL_TEST_HOST,
+                port=_LOCAL_TEST_PORT,
+                user=_LOCAL_TEST_USER,
+                password=_LOCAL_TEST_PASSWORD,
+                charset="utf8mb4",
+                autocommit=True,
+            )
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(f"DROP DATABASE IF EXISTS `{_TEST_DB_NAME}`")
+            finally:
+                conn.close()
+        except Exception:
+            pass
+    shutil.rmtree(_TEST_UPLOAD_DIR, ignore_errors=True)
+
+
+atexit.register(_cleanup_disposable_test_env)
+
+
+def tearDownModule():
+    _cleanup_disposable_test_env()
 
 
 class TestTalentMatchE2E(unittest.TestCase):
@@ -1135,6 +1239,176 @@ class TestTalentMatchE2E(unittest.TestCase):
         # Non-admin blocked from /api/admin/applications
         self.assertEqual(self.client.get("/api/admin/applications", headers=nc_headers).status_code, 403)
         self.assertEqual(self.client.get("/api/admin/applications").status_code, 401)
+
+    def test_14_temporary_admin_provisioning_security(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        provision_url = "/api/auth/provision-admin"
+        target_email = "platform.admin@talentmatch.ai"
+        strong_secret = "ProvSec-" + uuid.uuid4().hex + "-Random99"
+        admin_pw = "Adm!nProv#2026Secure"
+
+        # Verify strict disposable test database isolation before inspecting accounts
+        resolved_uri = make_url(app.config["SQLALCHEMY_DATABASE_URI"])
+        self.assertIn(resolved_uri.host, ("127.0.0.1", "localhost"))
+        self.assertEqual(resolved_uri.database, _TEST_DB_NAME)
+
+        # Snapshot existing accounts to ensure they remain completely unchanged
+        with app.app_context():
+            existing_before = {
+                u.email: (u.role, u.is_active, u.password_hash)
+                for u in User.query.filter(
+                    User.email.in_(["admin@talentmatch.ai", "candidate@talentmatch.ai", "recruiter@talentmatch.ai"])
+                ).all()
+            }
+            self.assertIsNone(
+                User.query.filter_by(email=target_email).first(),
+                msg="Isolated disposable test DB unexpectedly already contains target_email",
+            )
+
+        prev_env = os.environ.get("ADMIN_PROVISION_SECRET")
+        created_admin_id = None
+        try:
+            # 1. Disabled when secret is missing or < 32 chars
+            os.environ.pop("ADMIN_PROVISION_SECRET", None)
+            r_unset = self.client.post(provision_url, json={"email": target_email, "password": admin_pw})
+            self.assertEqual(r_unset.status_code, 404)
+
+            os.environ["ADMIN_PROVISION_SECRET"] = "too-short-secret"
+            r_short = self.client.post(
+                provision_url,
+                headers={"X-Provision-Secret": "too-short-secret"},
+                json={"email": target_email, "password": admin_pw},
+            )
+            self.assertEqual(r_short.status_code, 404)
+
+            # 2. Configure valid >= 32 char secret
+            os.environ["ADMIN_PROVISION_SECRET"] = strong_secret
+
+            # Missing or incorrect X-Provision-Secret header rejected with 403
+            r_missing_hdr = self.client.post(provision_url, json={"email": target_email, "password": admin_pw})
+            self.assertEqual(r_missing_hdr.status_code, 403)
+            r_bad_hdr = self.client.post(
+                provision_url,
+                headers={"X-Provision-Secret": "wrong-secret-" + uuid.uuid4().hex},
+                json={"email": target_email, "password": admin_pw},
+            )
+            self.assertEqual(r_bad_hdr.status_code, 403)
+
+            # Strict email allowlisting rejects admin@talentmatch.ai, candidates, recruiters, etc.
+            for forbidden_email in ["admin@talentmatch.ai", "candidate@talentmatch.ai", "other.admin@talentmatch.ai"]:
+                r_forbid = self.client.post(
+                    provision_url,
+                    headers={"X-Provision-Secret": strong_secret},
+                    json={"email": forbidden_email, "password": admin_pw},
+                )
+                self.assertEqual(r_forbid.status_code, 403)
+
+            # Reject password < 12 characters
+            r_weak_pw = self.client.post(
+                provision_url,
+                headers={"X-Provision-Secret": strong_secret},
+                json={"email": target_email, "password": "Short123"},
+            )
+            self.assertEqual(r_weak_pw.status_code, 400)
+
+            # Reject non-string or over-length full_name values (int, array, object, > 150 chars)
+            for bad_name in [123, ["Admin"], {"name": "Admin"}, "A" * 151]:
+                r_bad_name = self.client.post(
+                    provision_url,
+                    headers={"X-Provision-Secret": strong_secret},
+                    json={"full_name": bad_name, "email": target_email, "password": admin_pw},
+                )
+                self.assertEqual(r_bad_name.status_code, 400)
+                self.assertIn("error", r_bad_name.get_json())
+
+            # 3. Concurrent provisioning race creates strictly one row (one 201, one 409)
+            def _attempt_create():
+                local_client = app.test_client()
+                return local_client.post(
+                    provision_url,
+                    headers={"X-Provision-Secret": strong_secret},
+                    json={"full_name": "Platform Administrator", "email": target_email, "password": admin_pw},
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [pool.submit(_attempt_create) for _ in range(2)]
+                race_resps = [f.result() for f in futures]
+
+            statuses = sorted(resp.status_code for resp in race_resps)
+            self.assertEqual(statuses, [201, 409], msg=f"Unexpected race statuses: {statuses}")
+
+            created_resp = next(resp for resp in race_resps if resp.status_code == 201)
+            created_json = created_resp.get_json()
+            created_admin_id = created_json["user"]["id"]
+            self.assertEqual(created_json["user"]["email"], target_email)
+            self.assertEqual(created_json["user"]["role"], "admin")
+            self.assertTrue(created_json["user"]["is_active"])
+            self.assertNotIn("password_hash", created_json["user"])
+
+            # Explicit sequential duplicate call also returns 409
+            r_dup = self.client.post(
+                provision_url,
+                headers={"X-Provision-Secret": strong_secret},
+                json={"email": target_email, "password": admin_pw},
+            )
+            self.assertEqual(r_dup.status_code, 409)
+
+            # Verify no secrets or passwords leaked into ActivityLog
+            with app.app_context():
+                self.assertEqual(User.query.filter_by(email=target_email).count(), 1)
+                prov_logs = ActivityLog.query.filter(
+                    ActivityLog.action.in_(["ADMIN_PROVISIONED", "ADMIN_PROVISION_DENIED"])
+                ).order_by(ActivityLog.created_at.desc()).limit(10).all()
+                for entry in prov_logs:
+                    details = entry.details or ""
+                    self.assertNotIn(strong_secret, details)
+                    self.assertNotIn(admin_pw, details)
+
+            # 4. Provisioned admin can sign in and verify role + active status safely
+            login_resp = self.client.post(
+                "/api/auth/login",
+                json={"email": target_email, "password": admin_pw, "role": "admin"},
+            )
+            self.assertEqual(login_resp.status_code, 200)
+            new_admin_token = login_resp.get_json()["access_token"]
+            na_headers = self._headers(new_admin_token)
+
+            me_resp = self.client.get("/api/auth/me", headers=na_headers)
+            self.assertEqual(me_resp.status_code, 200)
+            self.assertEqual(me_resp.get_json()["role"], "admin")
+            self.assertTrue(me_resp.get_json()["is_active"])
+
+            users_resp = self.client.get("/api/admin/users?role=admin", headers=na_headers)
+            self.assertEqual(users_resp.status_code, 200)
+            self.assertTrue(any(u["email"] == target_email and u["is_active"] for u in users_resp.get_json()))
+
+            # Existing accounts remained completely untouched
+            with app.app_context():
+                for em, prev_vals in existing_before.items():
+                    cur = User.query.filter_by(email=em).first()
+                    self.assertIsNotNone(cur)
+                    self.assertEqual((cur.role, cur.is_active, cur.password_hash), prev_vals)
+
+            # 5. Removing env secret disables the endpoint immediately
+            os.environ.pop("ADMIN_PROVISION_SECRET", None)
+            r_after_disable = self.client.post(
+                provision_url,
+                headers={"X-Provision-Secret": strong_secret},
+                json={"email": target_email, "password": admin_pw},
+            )
+            self.assertEqual(r_after_disable.status_code, 404)
+        finally:
+            if prev_env is None:
+                os.environ.pop("ADMIN_PROVISION_SECRET", None)
+            else:
+                os.environ["ADMIN_PROVISION_SECRET"] = prev_env
+            if created_admin_id is not None:
+                with app.app_context():
+                    prov_u = db.session.get(User, created_admin_id)
+                    if prov_u and prov_u.email == target_email:
+                        db.session.delete(prov_u)
+                        db.session.commit()
 
 
 if __name__ == "__main__":

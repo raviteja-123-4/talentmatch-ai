@@ -1,6 +1,9 @@
+import hmac
+import os
 from urllib.parse import urlparse
 from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import create_access_token, jwt_required
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from models import db, User, CandidateProfile, RecruiterProfile, Skill, InterviewRecord
 from utils.auth import get_current_user, log_activity, create_notification
 
@@ -15,7 +18,7 @@ DEV_DEMO_EMAIL_BY_ROLE = {
 
 @auth_bp.route("/register", methods=["POST"])
 def register():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     full_name = (data.get("full_name") or "").strip()
     email = (data.get("email") or "").strip().lower()
     password = data.get("password") or ""
@@ -23,45 +26,67 @@ def register():
 
     if not full_name or not email or not password:
         return jsonify({"error": "Full name, email, and password are required"}), 400
+    if "@" not in email or "." not in email.split("@", 1)[-1]:
+        return jsonify({"error": "Please provide a valid email address"}), 400
     if len(password) < 6:
         return jsonify({"error": "Password must be at least 6 characters"}), 400
     if role not in ("candidate", "recruiter"):
         return jsonify({"error": "Self-registration is allowed only for candidate or recruiter roles"}), 400
+
+    years_exp = 0.0
+    if role == "candidate" and data.get("years_experience") not in (None, ""):
+        try:
+            years_exp = float(data.get("years_experience"))
+        except (TypeError, ValueError):
+            return jsonify({"error": "years_experience must be a valid number"}), 400
+        if years_exp < 0 or years_exp > 70:
+            return jsonify({"error": "years_experience must be between 0 and 70"}), 400
+
     if User.query.filter_by(email=email).first():
         return jsonify({"error": "An account with this email already exists"}), 409
 
     user = User(full_name=full_name, email=email, role=role, is_active=True)
     user.set_password(password)
-    db.session.add(user)
-    db.session.flush()
 
-    if role == "candidate":
-        profile = CandidateProfile(
-            user_id=user.id,
-            phone=data.get("phone", ""),
-            location=data.get("location", ""),
-            headline=data.get("headline", "Aspiring Software Professional"),
-            desired_role=data.get("desired_role", ""),
-            years_experience=float(data.get("years_experience") or 0.0),
-            education_level=data.get("education_level", "Bachelor"),
-        )
-        db.session.add(profile)
-    else:
-        company_name = (data.get("company_name") or "").strip()
-        if not company_name:
-            company_name = f"{full_name}'s Organization"
-        profile = RecruiterProfile(
-            user_id=user.id,
-            company_name=company_name,
-            designation=data.get("designation", "Talent Acquisition Specialist"),
-            industry=data.get("industry", "Information Technology"),
-            location=data.get("location", "Remote"),
-            verified=True,
-        )
-        db.session.add(profile)
+    try:
+        db.session.add(user)
+        db.session.flush()
 
-    db.session.commit()
-    log_activity(user.id, "USER_REGISTERED", "user", user.id, f"Registered new {role} account: {email}")
+        if role == "candidate":
+            profile = CandidateProfile(
+                user_id=user.id,
+                phone=(data.get("phone") or "").strip()[:40],
+                location=(data.get("location") or "").strip()[:120],
+                headline=(data.get("headline") or "Aspiring Software Professional").strip()[:200],
+                desired_role=(data.get("desired_role") or "").strip()[:150],
+                years_experience=years_exp,
+                education_level=(data.get("education_level") or "Bachelor").strip()[:100],
+            )
+            db.session.add(profile)
+        else:
+            company_name = (data.get("company_name") or "").strip()[:180]
+            if not company_name:
+                company_name = f"{full_name}'s Organization"[:180]
+            profile = RecruiterProfile(
+                user_id=user.id,
+                company_name=company_name,
+                designation=(data.get("designation") or "Talent Acquisition Specialist").strip()[:120],
+                industry=(data.get("industry") or "Information Technology").strip()[:120],
+                location=(data.get("location") or "Remote").strip()[:120],
+                verified=True,
+            )
+            db.session.add(profile)
+
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "An account with this email already exists"}), 409
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        print(f"[Register DB Error] role={role} error_type={type(exc).__name__}", flush=True)
+        return jsonify({"error": "Unable to complete registration due to a database error. Please try again."}), 500
+
+    log_activity(user.id, "USER_REGISTERED", "user", user.id, f"Registered new {role} account")
     create_notification(
         user.id,
         "Welcome to TalentMatch AI",
@@ -300,3 +325,83 @@ def get_interview_room_access(interview_id):
         "room_name": room_name,
         "interview": iv.to_dict(),
     }), 200
+
+
+ALLOWED_PROVISION_ADMIN_EMAIL = "platform.admin@talentmatch.ai"
+MIN_PROVISION_SECRET_LEN = 32
+MIN_PROVISION_PASSWORD_LEN = 12
+
+
+@auth_bp.route("/provision-admin", methods=["POST"])
+def provision_admin():
+    """
+    Temporary one-time admin provisioning endpoint.
+    Disabled (404) unless ADMIN_PROVISION_SECRET (>= 32 chars) is explicitly configured.
+    Strictly allowlists platform.admin@talentmatch.ai and never modifies existing users.
+    """
+    configured_secret = (os.environ.get("ADMIN_PROVISION_SECRET") or "").strip()
+    if len(configured_secret) < MIN_PROVISION_SECRET_LEN:
+        return jsonify({"error": "Endpoint not available"}), 404
+
+    provided_secret = (request.headers.get("X-Provision-Secret") or "").strip()
+    if not provided_secret or not hmac.compare_digest(provided_secret, configured_secret):
+        log_activity(None, "ADMIN_PROVISION_DENIED", "user", None, "Rejected admin provisioning attempt with invalid secret")
+        return jsonify({"error": "Unauthorized provisioning request"}), 403
+
+    data = request.get_json(silent=True) or {}
+    raw_email = data.get("email")
+    email = raw_email.strip().lower() if isinstance(raw_email, str) else ""
+    password = data.get("password") or ""
+
+    if email != ALLOWED_PROVISION_ADMIN_EMAIL:
+        return jsonify({"error": "Target email is not permitted for admin provisioning"}), 403
+
+    raw_full_name = data.get("full_name")
+    if raw_full_name is None:
+        full_name = "Platform Administrator"
+    elif not isinstance(raw_full_name, str):
+        return jsonify({"error": "full_name must be a valid string"}), 400
+    else:
+        cleaned_name = raw_full_name.strip()
+        if len(cleaned_name) > 150:
+            return jsonify({"error": "full_name must be at most 150 characters"}), 400
+        full_name = cleaned_name or "Platform Administrator"
+
+    if not isinstance(password, str) or not password.strip() or len(password) < MIN_PROVISION_PASSWORD_LEN:
+        return jsonify({"error": f"Admin password must be at least {MIN_PROVISION_PASSWORD_LEN} characters"}), 400
+
+    existing = User.query.filter_by(email=ALLOWED_PROVISION_ADMIN_EMAIL).first()
+    if existing:
+        return jsonify({"error": "Admin account already exists"}), 409
+
+    admin_user = User(
+        full_name=full_name,
+        email=ALLOWED_PROVISION_ADMIN_EMAIL,
+        role="admin",
+        is_active=True,
+    )
+    admin_user.set_password(password)
+
+    try:
+        db.session.add(admin_user)
+        db.session.commit()
+    except IntegrityError:
+        db.session.rollback()
+        return jsonify({"error": "Admin account already exists"}), 409
+    except SQLAlchemyError as exc:
+        db.session.rollback()
+        print(f"[Admin Provision DB Error] error_type={type(exc).__name__}", flush=True)
+        return jsonify({"error": "Unable to provision admin account due to a database error."}), 500
+
+    log_activity(
+        admin_user.id,
+        "ADMIN_PROVISIONED",
+        "user",
+        admin_user.id,
+        f"One-time admin account provisioned for {admin_user.email}",
+    )
+
+    return jsonify({
+        "message": "Admin account provisioned successfully",
+        "user": admin_user.to_dict(),
+    }), 201
