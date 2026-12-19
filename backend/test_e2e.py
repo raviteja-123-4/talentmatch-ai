@@ -203,6 +203,23 @@ class TestTalentMatchE2E(unittest.TestCase):
         fp_resp = self.client.post("/api/auth/forgot-password", json={"email": "candidate@talentmatch.ai"})
         self.assertEqual(fp_resp.status_code, 200)
 
+        # Admin self-registration must remain strictly disallowed
+        admin_reg = self.client.post(
+            "/api/auth/register",
+            json={
+                "full_name": "Unauthorized Admin",
+                "email": f"admin_attempt_{uuid.uuid4().hex[:6]}@example.com",
+                "password": "TestPassword@123",
+                "role": "admin",
+            },
+        )
+        self.assertEqual(admin_reg.status_code, 400)
+
+        # Existing seeded resumes and applications remain accessible
+        cand_hdrs = self._headers(self.cand_token)
+        self.assertGreaterEqual(len(self.client.get("/api/candidate/resume", headers=cand_hdrs).get_json()), 1)
+        self.assertGreaterEqual(len(self.client.get("/api/candidate/applications", headers=cand_hdrs).get_json()), 1)
+
     def test_04_candidate_profile_update_and_resume_flow(self):
         token = self.__class__.new_cand_token
         self.assertIsNotNone(token)

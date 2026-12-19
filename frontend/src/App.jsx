@@ -9,8 +9,7 @@ const AboutPage = lazy(() => import('./pages/public/AboutPage'));
 const FeaturesPage = lazy(() => import('./pages/public/FeaturesPage'));
 const HowItWorksPage = lazy(() => import('./pages/public/HowItWorksPage'));
 const ContactPage = lazy(() => import('./pages/public/ContactPage'));
-const LoginPage = lazy(() => import('./pages/public/LoginPage'));
-const RegisterPage = lazy(() => import('./pages/public/RegisterPage'));
+const AuthPage = lazy(() => import('./pages/public/AuthPage'));
 const ForgotPasswordPage = lazy(() => import('./pages/public/ForgotPasswordPage'));
 
 // Candidate Portal Pages (lazy-loaded)
@@ -75,8 +74,14 @@ export default function App() {
             <Route path="/features" element={<FeaturesPage />} />
             <Route path="/how-it-works" element={<HowItWorksPage />} />
             <Route path="/contact" element={<ContactPage />} />
-            <Route path="/login" element={<LoginPage />} />
-            <Route path="/register" element={<RegisterPage />} />
+            <Route path="/login" element={<AuthPage key="login" mode="login" />} />
+            <Route path="/register" element={<AuthPage key="register" mode="register" />} />
+            <Route path="/signin" element={<Navigate to="/login" replace />} />
+            <Route path="/signup" element={<Navigate to="/register" replace />} />
+            <Route path="/auth" element={<Navigate to="/login" replace />} />
+            <Route path="/candidate/login" element={<Navigate to="/login" replace />} />
+            <Route path="/recruiter/login" element={<Navigate to="/login" replace />} />
+            <Route path="/admin/login" element={<Navigate to="/login" replace />} />
             <Route path="/forgot-password" element={<ForgotPasswordPage />} />
 
             {/* Candidate Portal Routes */}
